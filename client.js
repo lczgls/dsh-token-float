@@ -368,11 +368,13 @@ window.__ModuleLoader__.load({
 			/** Add freshly observed spend to today and mirror it to the Host. */
 			const book = (sessionId, amount) => {
 				if (!(amount > 0)) return;
+				// Once a GET answers, the Host replay owns the figure; page arithmetic
+				// must not drift away from it.
+				if (ledgerAuthoritative) return;
 				rollDay();
 				day.cost += amount;
 				if (sessionId) pageBooked.add(sessionId);
 				writeJSON(DAY_KEY, day);
-				ledgerPush();
 			};
 
 			/** Remember how far this Session has already been booked. */
@@ -946,81 +948,48 @@ window.__ModuleLoader__.load({
 			pullBalance(true);
 
 			/**
-			 * Durable daily ledger.
+			 * Durable daily ledger, Host-authoritative.
 			 *
-			 * `localStorage` is per-site and dies with the site data; the Host keeps the
-			 * same number in `~/.dsh/dsh-token-float/ledger.json`. The client mirrors
-			 * every change there when the route exists and reads it back on start-up
-			 * (the larger of the two wins, so a day never regresses). A Host that has
-			 * not been restarted yet answers 404 and the meter stays local-only.
+			 * The Host replays the Session logs through the same price table and owns
+			 * `~/.dsh/dsh-token-float/ledger.json`; this page only polls it. Booking in
+			 * the page is a fallback for a Host without the route (404), and it stops as
+			 * soon as one GET succeeds.
 			 */
-			const LEDGER_PUSH_GAP_MS = 5000;
-			let ledgerAt = 0;
-			let ledgerPushPending = false;
-			/** Set once the probe proves there is no Host route, so we stop posting 404s. */
-			let ledgerOff = false;
-
-			const ledgerPush = (force, reset) => {
-				if (disposed || ledgerOff) return;
-				const now = Date.now();
-				if (!force && now - ledgerAt < LEDGER_PUSH_GAP_MS) {
-					ledgerPushPending = true;
-					return;
-				}
-				ledgerAt = now;
-				ledgerPushPending = false;
-				try {
-					fetch(LEDGER_ROUTE, {
-						method: "POST",
-						headers: { "content-type": "application/json" },
-						body: JSON.stringify({
-							day: day.date,
-							cost: Math.round(day.cost * 1e6) / 1e6,
-							...(reset ? { reset: true } : {})
-						}),
-						keepalive: true
-					}).catch(() => {});
-				} catch {}
-			};
+			const LEDGER_PULL_MS = 15000;
+			/** Set once a GET proved the Host ledger is authoritative. */
+			let ledgerAuthoritative = false;
 
 			const ledgerPull = async () => {
 				try {
 					const response = await fetch(LEDGER_ROUTE, { headers: { accept: "application/json" } });
 					if (!response.ok) {
-						ledgerOff = true;
+						ledgerAuthoritative = false;
 						return;
 					}
-					ledgerOff = false;
+					ledgerAuthoritative = true;
 					const payload = await response.json();
 					const remote = payload && payload.days ? Number(payload.days[day.date]) : NaN;
 					if (Number.isFinite(remote) && Math.abs(remote - day.cost) > 1e-9) {
-						// The Host ledger is the durable record (it is re-seeded from the session
-						// logs), so it also wins when it is *lower*: that is how a page holding an
-						// inflated local figure gets repaired instead of pushing it back forever.
+						// The Host replay is the durable record, so it also wins when it is
+						// *lower*: that is how a page holding an inflated figure is repaired.
 						day.cost = remote;
 						writeJSON(DAY_KEY, day);
 						publish();
 					}
-				} catch {}
+				} catch {
+					ledgerAuthoritative = false;
+				}
 			};
+			const ledgerTimer = setInterval(ledgerPull, LEDGER_PULL_MS);
 			ledgerPull();
 
-			// One-off repair: up to 1.2.x the day figure booked each Session's entire
-			// history the first time it was opened, so today's number can sit far above
-			// what was spent. Drop it, and mark the first Session seen as already booked
-			// so the next build cannot re-add the history.
+			// One-off repair from the 1.2.x era: the Host ledger is the authority now,
+			// so the inflated local day figure is dropped in favour of a pull.
 			if (!readJSON(MIGRATED_KEY, null)) {
 				writeJSON(MIGRATED_KEY, { at: Date.now() });
-				day = { date: todayKey(Date.now()), cost: 0 };
-				writeJSON(DAY_KEY, day);
 				state.fresh = true;
-				// The Host ledger is re-seeded from the session logs, so adopt its figure for
-				// today instead of pushing our zero over it.
 				ledgerPull();
 			}
-			const ledgerTimer = setInterval(() => {
-				if (ledgerPushPending) ledgerPush(true);
-			}, LEDGER_PUSH_GAP_MS);
 
 			// The first build can seed the day figure and push it to the Host, so it runs
 			// only once everything it calls is initialised.
@@ -1036,8 +1005,6 @@ window.__ModuleLoader__.load({
 				refresh: publish,
 				updateSettings: (patch) => writeSettings(patch),
 				dispose: () => {
-					// Flush before flipping `disposed`, otherwise the guard swallows it.
-					if (ledgerPushPending) ledgerPush(true);
 					disposed = true;
 					clearInterval(tick);
 					clearInterval(balanceTimer);

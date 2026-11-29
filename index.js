@@ -5,36 +5,42 @@
  * the `tokenUsage` / `contextPressure` projections the Host already publishes
  * for the Session and renders them in the `sidebar.footer.action` slot.
  *
- * This half adds the one thing a browser cannot do by itself — a durable daily
- * ledger. "How much did today cost" used to live in `localStorage`, which dies
- * with site data or on another machine; here it is a small JSON file under
- * `~/.dsh`, reachable from the page through one authenticated route:
+ * This half owns the durable daily ledger, and it is the authority for "how
+ * much did today cost". The figure is replayed from the Session logs under
+ * `~/.dsh/sessions/*\/*\/session.v4.jsonl.zstd` through the same price table
+ * the client uses (`recalc.mjs`), so a page reload, a second tab or a stale
+ * bundle can no longer inflate it:
  *
- *   GET  /dsh-token-float-api/ledger                → { ok, days: { "YYYY-MM-DD": cost } }
- *   POST /dsh-token-float-api/ledger { day, cost }  → { ok, days }
+ *   GET  /dsh-token-float-api/ledger  → { ok, days: { "YYYY-MM-DD": cost }, authoritative: true }
+ *   POST /dsh-token-float-api/ledger  → accepted and ignored (older clients)
  *
- * The client probes the route on start-up and silently falls back to
- * `localStorage` when it answers 404 (a Host that has not restarted yet), so
- * the meter keeps working either way.
+ * A GET also kicks a refresh of the replay (at most every 30s), so the next
+ * poll answers with the recomputed day. A Host that has not been restarted yet
+ * answers 404 and the client falls back to its own arithmetic.
  *
  * @module dsh-token-float
  */
 
+import { spawn } from 'node:child_process'
 import { promises as fs } from 'node:fs'
 import { homedir } from 'node:os'
 import { dirname, join } from 'node:path'
+import { fileURLToPath } from 'node:url'
 
 /** URL prefix owned by this plugin; everything under it is the ledger RPC. */
 const ROUTE_PREFIX = '/dsh-token-float-api'
 
-/** Ledger file: one small JSON document, rewritten on every flush. */
+/** Ledger file: one small JSON document, rewritten by the replay. */
 const LEDGER_PATH = join(homedir(), '.dsh', 'dsh-token-float', 'ledger.json')
 
-/** Guard against a runaway body from a misbehaving client. */
-const MAX_BODY_BYTES = 8 * 1024
+/** The replay that owns the file, next to this module. */
+const RECALC_PATH = fileURLToPath(new URL('./recalc.mjs', import.meta.url))
 
-/** Serialises read-modify-write cycles so two flushes cannot lose an update. */
-let writeChain = Promise.resolve()
+/** Do not respawn the replay more often than this. */
+const RECALC_GAP_MS = 30_000
+
+let recalcAt = 0
+let recalcBusy = false
 
 function respond(res, status, payload) {
   const body = JSON.stringify(payload)
@@ -59,39 +65,24 @@ async function readLedger() {
   }
 }
 
-async function writeLedger(ledger) {
-  await fs.mkdir(dirname(LEDGER_PATH), { recursive: true })
-  const tmp = LEDGER_PATH + '.tmp'
-  await fs.writeFile(tmp, JSON.stringify(ledger, null, 2), 'utf8')
-  await fs.rename(tmp, LEDGER_PATH)
-}
-
-/** Merge one day figure; `Math.max` keeps a stale flush from shrinking it. */
-function mergeDay(ledger, day, cost) {
-  const previous = Number(ledger.days[day])
-  const next = Number.isFinite(previous) ? Math.max(previous, cost) : cost
-  ledger.days[day] = Math.round(next * 1e6) / 1e6
-  return ledger
-}
-
-function readBody(req) {
-  return new Promise((resolve, reject) => {
-    const chunks = []
-    let size = 0
-    req.on('data', (chunk) => {
-      size += chunk.length
-      if (size > MAX_BODY_BYTES) {
-        const error = new Error('body too large')
-        error.status = 413
-        reject(error)
-        req.destroy()
-        return
-      }
-      chunks.push(chunk)
-    })
-    req.on('end', () => resolve(Buffer.concat(chunks).toString('utf8')))
-    req.on('error', reject)
-  })
+/**
+ * Ask the replay to refresh today (and yesterday) in the background. The
+ * process is detached from the request: a GET never waits for a 2s replay of
+ * every Session log.
+ */
+function kickRecalc() {
+  if (recalcBusy || Date.now() - recalcAt < RECALC_GAP_MS) return
+  recalcAt = Date.now()
+  recalcBusy = true
+  try {
+    const child = spawn(process.execPath, [RECALC_PATH, '--days', '2', '--quiet'], { stdio: 'ignore' })
+    const done = () => { recalcBusy = false }
+    child.on('exit', done)
+    child.on('error', done)
+    child.unref()
+  } catch {
+    recalcBusy = false
+  }
 }
 
 /** The Loader row the client-module scan needs; the ledger route hangs off it. */
@@ -118,44 +109,21 @@ export function apply(ctx) {
               return
             }
             if (req.method === 'GET') {
+              kickRecalc()
               const ledger = await readLedger()
-              respond(res, 200, { ok: true, days: ledger.days })
+              respond(res, 200, { ok: true, days: ledger.days, authoritative: true })
               return
             }
             if (req.method !== 'POST') {
               respond(res, 405, { error: 'ledger accepts GET or POST' })
               return
             }
-            const raw = await readBody(req)
-            let args
-            try {
-              args = raw.length > 0 ? JSON.parse(raw) : {}
-            } catch {
-              respond(res, 400, { error: 'invalid JSON body' })
-              return
-            }
-            const day = typeof args.day === 'string' ? args.day : ''
-            const cost = Number(args.cost)
-            if (!/^\d{4}-\d{2}-\d{2}$/.test(day) || !Number.isFinite(cost) || cost < 0) {
-              respond(res, 400, { error: 'expected { day: "YYYY-MM-DD", cost: number >= 0 }' })
-              return
-            }
-            // 'reset' is the migration escape hatch: the client is the only
-            // writer, and it needs one way to lower a figure an older version
-            // inflated. Normal flushes keep the max so a stale push cannot
-            // shrink the day.
-            const reset = args.reset === true
-            let days = null
-            writeChain = writeChain.then(async () => {
-              const current = await readLedger()
-              const ledger = reset
-                ? { version: 1, days: { ...current.days, [day]: Math.round(cost * 1e6) / 1e6 } }
-                : mergeDay(current, day, cost)
-              await writeLedger(ledger)
-              days = ledger.days
-            })
-            await writeChain
-            respond(res, 200, { ok: true, days: days || {} })
+            // Older clients still post their own arithmetic. Accept the flush so
+            // they stay quiet, but never let it define the figure: the replay owns
+            // the file. Drain the body so the connection can be reused.
+            req.resume()
+            const ledger = await readLedger()
+            respond(res, 200, { ok: true, days: ledger.days, authoritative: true })
           } catch (error) {
             const status = (error && error.status) || 500
             if (status === 500) console.warn('[dsh-token-float] ledger ' + (method || 'unknown') + ' failed: ' + String((error && error.stack) || error))
