@@ -966,8 +966,11 @@ window.__ModuleLoader__.load({
 						ledgerAuthoritative = false;
 						return;
 					}
-					ledgerAuthoritative = true;
 					const payload = await response.json();
+					// Only a Host that says it recomputed the day is authoritative: an older
+					// Host answers 200 with the same shape but never refreshes the file, and
+					// trusting it would freeze the readout at whatever was last written.
+					ledgerAuthoritative = Boolean(payload && payload.authoritative === true);
 					const remote = payload && payload.days ? Number(payload.days[day.date]) : NaN;
 					if (Number.isFinite(remote) && Math.abs(remote - day.cost) > 1e-9) {
 						// The Host replay is the durable record, so it also wins when it is
