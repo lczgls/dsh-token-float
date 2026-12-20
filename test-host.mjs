@@ -1,6 +1,6 @@
 
 import fs from "node:fs";
-const SRC = fs.readFileSync("/home/lou/workspace/tf-work/client.js", "utf8");
+const SRC = fs.readFileSync(new URL("./client.js", import.meta.url), "utf8");
 
 const PEAK = Date.parse("2026-11-10T10:00:00+08:00");   // Tuesday 10:00 Asia/Shanghai
 const OFF  = Date.parse("2026-11-10T13:00:00+08:00");   // Tuesday 13:00 (lunch gap, off-peak)
