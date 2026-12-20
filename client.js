@@ -12,20 +12,12 @@ window.__ModuleLoader__.load({
 
 		/** Browser-local settings key. */
 		const SETTINGS_KEY = "dsh.token-float.settings.v3";
-		/** Browser-local per-day spend key. */
-		const DAY_KEY = "dsh.token-float.day.v1";
 		/**
-		 * Per-session cost frontier. A session's cumulative figure says nothing about
-		 * which day the money was spent in, so the meter remembers the last value it
-		 * already booked and treats only the growth as new. This is the difference
-		 * between "today" and "this chat's entire history".
+		 * Browser-local cache of the Host's per-day figure. "Today" is owned by the
+		 * Host ledger; this cache only lets the row paint the last known value before
+		 * the first poll answers.
 		 */
-		const SEEN_KEY = "dsh.token-float.seen.v1";
-		/** Sessions older than this are forgotten; they would be re-seeded anyway. */
-		const SEEN_TTL_MS = 60 * 24 * 3600 * 1000;
-		const SEEN_MAX = 200;
-		/** One-shot marker: figures written before 1.3.0 booked session history as today. */
-		const MIGRATED_KEY = "dsh.token-float.migrated.v3";
+		const DAY_KEY = "dsh.token-float.day.v1";
 		/** Host route that keeps the same per-day figure on disk (404 on older Hosts). */
 		const LEDGER_ROUTE = "/dsh-token-float-api/ledger";
 		/** Silence after which a running turn is reported as local work, not model billing. */
@@ -272,40 +264,10 @@ window.__ModuleLoader__.load({
 			const key = todayKey(Date.now());
 			const stored = readJSON(DAY_KEY, null);
 			if (stored && stored.date === key && Number.isFinite(stored.cost)) {
-				return {
-					date: key,
-					cost: stored.cost,
-					seeded: stored.seeded && typeof stored.seeded === "object" ? stored.seeded : {}
-				};
+				return { date: key, cost: stored.cost };
 			}
-			return { date: key, cost: 0, seeded: {} };
+			return { date: key, cost: 0 };
 		}
-
-		function loadSeen() {
-			const stored = readJSON(SEEN_KEY, {});
-			const now = Date.now();
-			const seen = {};
-			for (const [id, record] of Object.entries(stored)) {
-				if (!record || typeof record !== "object") continue;
-				if (Number.isFinite(record.at) && now - record.at > SEEN_TTL_MS) continue;
-				// Older builds wrote an all-zero frame as "observed"; that shell carries no
-				// information and would make the next real frame look like fresh spending.
-				const zeroTok =
-					record.tok && !record.tok.miss && !record.tok.hit && !record.tok.write && !record.tok.out;
-				const zeroHost = !Number.isFinite(record.host) || record.host === 0;
-				if (!record.observed && zeroTok && zeroHost) continue;
-				seen[id] = record;
-			}
-			return seen;
-		}
-
-		function saveSeen(seen) {
-			const entries = Object.entries(seen)
-				.sort((left, right) => (right[1].at || 0) - (left[1].at || 0))
-				.slice(0, SEEN_MAX);
-			writeJSON(SEEN_KEY, Object.fromEntries(entries));
-		}
-
 		function faceSnapshot(face) {
 			if (!face || typeof face.getSnapshot !== "function") return void 0;
 			try {
@@ -350,10 +312,6 @@ window.__ModuleLoader__.load({
 			let disposed = false;
 			let settings = readSettings();
 			let day = loadDay();
-			/** Booked frontier per Session, shared across page loads and days. */
-			const seen = loadSeen();
-			/** Sessions already booked in this page lifetime; switches must not re-book. */
-			const pageBooked = new Set();
 
 			/** Roll the day document over when the Beijing date changes. */
 			const rollDay = () => {
@@ -363,46 +321,6 @@ window.__ModuleLoader__.load({
 					writeJSON(DAY_KEY, day);
 				}
 				return day;
-			};
-
-			/** Add freshly observed spend to today and mirror it to the Host. */
-			const book = (sessionId, amount) => {
-				if (!(amount > 0)) return;
-				// Once a GET answers, the Host replay owns the figure; page arithmetic
-				// must not drift away from it.
-				if (ledgerAuthoritative) return;
-				rollDay();
-				day.cost += amount;
-				if (sessionId) pageBooked.add(sessionId);
-				writeJSON(DAY_KEY, day);
-			};
-
-			/** Remember how far this Session has already been booked. */
-			const markSeen = (sessionId, patch) => {
-				if (!sessionId) return;
-				const previous = seen[sessionId] || {};
-				const next = { ...previous, at: Date.now(), observed: true, day: todayKey(Date.now()) };
-				if (patch.tok) {
-					const t = patch.tok;
-					// An all-zero frame is an unpopulated projection, not an observation;
-					// storing it as the frontier would make the next real frame look like growth.
-					if (!previous.tok && !t.miss && !t.hit && !t.write && !t.out) return;
-					const old = previous.tok;
-					next.tok = old
-						? {
-							miss: Math.max(old.miss || 0, patch.tok.miss || 0),
-							hit: Math.max(old.hit || 0, patch.tok.hit || 0),
-							write: Math.max(old.write || 0, patch.tok.write || 0),
-							out: Math.max(old.out || 0, patch.tok.out || 0)
-						}
-						: { ...patch.tok };
-				}
-				if (Number.isFinite(patch.host)) {
-					if (!Number.isFinite(previous.host) && patch.host === 0) return;
-					next.host = Number.isFinite(previous.host) ? Math.max(previous.host, patch.host) : patch.host;
-				}
-				seen[sessionId] = next;
-				saveSeen(seen);
 			};
 			// The config page can change prices while the row is mounted; mirror it live.
 			const offSettings = subscribeSettings(() => {
@@ -420,8 +338,6 @@ window.__ModuleLoader__.load({
 				turnMark: 0,
 				lastTurn: null,
 				wasRunning: false,
-				/** Set once by the 1.3.0 migration: skip booking the first Session seen. */
-				fresh: false,
 				/** Host-attributed bookkeeping (see accountHost). */
 				hostSeen: false,
 				hostSessionId: void 0,
@@ -565,46 +481,11 @@ window.__ModuleLoader__.load({
 					state.wasRunning = raw.running;
 					state.lastPressure = void 0;
 					state.lastActivityAt = raw.running ? now : 0;
-					// An unpopulated frame is not an observation of zero tokens: leaving the
-					// session unanchored keeps the next real frame a *first* sighting, so its
-					// history is not billed as if it had just been spent.
+					// An unpopulated frame is not an observation of zero tokens: leave the
+					// session unanchored so the next real frame starts from its true totals.
 					if (raw.usage.miss + raw.usage.hit + raw.usage.write + raw.usage.out === 0) {
-						const knownFirst = raw.sessionId ? seen[raw.sessionId] : void 0;
-						if (!knownFirst || !knownFirst.tok) {
-							state.sessionId = null;
-							return;
-						}
+						state.sessionId = null;
 					}
-
-					// Only the growth since this Session was last seen is today's money. Its
-					// cumulative total covers its whole life; booking that wholesale is what
-					// used to inflate "today" by the history of every chat opened that day.
-					if (state.fresh && raw.sessionId) {
-						state.fresh = false;
-						pageBooked.add(raw.sessionId);
-					}
-					const known = raw.sessionId ? seen[raw.sessionId] : void 0;
-					// A first frame can arrive before the projection is populated; treating that
-					// empty reading as "seen 0 tokens" would rebook the whole session a frame later.
-					const priorTok = known && known.tok ? known.tok : null;
-					if (priorTok && raw.usage.miss + raw.usage.hit + raw.usage.write + raw.usage.out === 0) {
-						state.prev = { ...priorTok };
-						state.baselineUsage = { ...priorTok };
-						return;
-					}
-					// No stored frontier means this page has never seen the chat, so its whole
-					// life predates us: adopt the current totals as the baseline and book
-					// nothing. Later frames book only real growth.
-					if (raw.sessionId && !pageBooked.has(raw.sessionId) && known && known.tok && known.day === todayKey(Date.now())) {
-						const frontier = {
-							miss: Math.max(0, raw.usage.miss - known.tok.miss),
-							hit: Math.max(0, raw.usage.hit - known.tok.hit),
-							write: Math.max(0, raw.usage.write - known.tok.write),
-							out: Math.max(0, raw.usage.out - known.tok.out)
-						};
-						book(raw.sessionId, costOf(frontier, price));
-					}
-					if (raw.sessionId) markSeen(raw.sessionId, { tok: { ...raw.usage } });
 					return;
 				}
 
@@ -621,9 +502,7 @@ window.__ModuleLoader__.load({
 				if (spent > 0) {
 					state.increment += spent;
 					state.lastActivityAt = now;
-					book(raw.sessionId, spent);
 				}
-				if (raw.sessionId) markSeen(raw.sessionId, { tok: { ...raw.usage } });
 
 				if (raw.running && !state.wasRunning) {
 					state.turnMark = state.increment;
@@ -634,9 +513,8 @@ window.__ModuleLoader__.load({
 			};
 			/**
 			 * Host-attributed accounting, used while `contextTimeline.cost` covers the
-			 * session. The day ledger is fed the *change* in the Host's figure, so the
-			 * "today" number inherits the correct peak/off attribution too, without ever
-			 * booking the same tokens twice.
+			 * session. It only tracks the per-turn figure (`lastTurn`); "today" is owned
+			 * by the Host ledger, never by this page.
 			 */
 			const accountHost = (sessionId, costNow, running) => {
 				const now = Date.now();
@@ -646,42 +524,13 @@ window.__ModuleLoader__.load({
 					state.hostMark = costNow;
 					state.hostWasRunning = running;
 					state.lastActivityAt = running ? now : 0;
-
-					// Same rule as the token path: only the growth since the last sighting
-					// is today's money. A chat that predates today contributes nothing until
-					// it actually spends again.
-					if (state.fresh && sessionId) {
-						state.fresh = false;
-						pageBooked.add(sessionId);
-					}
-					if (sessionId && !pageBooked.has(sessionId)) {
-						const known = seen[sessionId];
-						const frontier = known && Number.isFinite(known.host) ? known.host : void 0;
-						if (frontier !== void 0) {
-							if (costNow === 0) {
-								state.hostPrev = frontier;
-								return;
-							}
-							if (known && known.day === todayKey(Date.now())) book(sessionId, Math.max(0, costNow - frontier));
-						} else if (costNow === 0) {
-							state.hostSessionId = void 0;
-							state.hostPrev = 0;
-							return;
-						}
-					}
-					if (sessionId) markSeen(sessionId, { host: costNow });
 					state.increment = 0;
 					return;
 				}
 
 				const delta = Math.max(0, costNow - state.hostPrev);
 				state.hostPrev = costNow;
-				if (delta > 0) {
-					state.lastActivityAt = now;
-					book(sessionId, delta);
-				}
-				// Keep the frontier current so a reload only books the growth.
-				if (sessionId) markSeen(sessionId, { host: costNow });
+				if (delta > 0) state.lastActivityAt = now;
 
 				if (running && !state.hostWasRunning) {
 					state.hostMark = costNow;
@@ -768,15 +617,12 @@ window.__ModuleLoader__.load({
 					state.hostSeen = true;
 					accountHost(sessionId, hostSplit.cost, running);
 				} else if (hostSplit) {
-					// The Host covers this Session but its fold is behind the live totals.
-					// Booking the token delta at local prices now, then the Host delta when the
-					// fold catches up, would charge the same work twice: wait for the Host and
-					// keep the ledger honest. The readout still uses the live token counts.
+					// The Host covers this Session but its fold is behind the live totals:
+					// follow the Host figure and let the Host replay own the day ledger.
 					state.hostSeen = true;
 					state.prev = { ...tokenUsage };
 					state.baselineUsage = { ...tokenUsage };
 					state.baselinePeak = tierInfo(Date.now()).peak;
-					if (sessionId) markSeen(sessionId, { tok: { ...tokenUsage } });
 				} else {
 					if (state.hostSeen) {
 						state.hostSeen = false;
@@ -951,27 +797,24 @@ window.__ModuleLoader__.load({
 			 * Durable daily ledger, Host-authoritative.
 			 *
 			 * The Host replays the Session logs through the same price table and owns
-			 * `~/.dsh/dsh-token-float/ledger.json`; this page only polls it. Booking in
-			 * the page is a fallback for a Host without the route (404), and it stops as
-			 * soon as one GET succeeds.
+			 * `~/.dsh/dsh-token-float/ledger.json`; this page only polls it. "Today" is
+			 * never accrued from page arithmetic: a missing or broken route leaves the
+			 * last known Host figure (or 0) on screen instead of an estimate that can
+			 * drift away from the real bill.
 			 */
 			const LEDGER_PULL_MS = 15000;
-			/** Set once a GET proved the Host ledger is authoritative. */
-			let ledgerAuthoritative = false;
 
 			const ledgerPull = async () => {
 				try {
 					const response = await fetch(LEDGER_ROUTE, { headers: { accept: "application/json" } });
-					if (!response.ok) {
-						ledgerAuthoritative = false;
-						return;
-					}
+					if (!response.ok) return;
 					const payload = await response.json();
 					// Only a Host that says it recomputed the day is authoritative: an older
 					// Host answers 200 with the same shape but never refreshes the file, and
 					// trusting it would freeze the readout at whatever was last written.
-					ledgerAuthoritative = Boolean(payload && payload.authoritative === true);
-					const remote = payload && payload.days ? Number(payload.days[day.date]) : NaN;
+					if (!payload || payload.authoritative !== true) return;
+					rollDay();
+					const remote = payload.days ? Number(payload.days[day.date]) : NaN;
 					if (Number.isFinite(remote) && Math.abs(remote - day.cost) > 1e-9) {
 						// The Host replay is the durable record, so it also wins when it is
 						// *lower*: that is how a page holding an inflated figure is repaired.
@@ -979,23 +822,12 @@ window.__ModuleLoader__.load({
 						writeJSON(DAY_KEY, day);
 						publish();
 					}
-				} catch {
-					ledgerAuthoritative = false;
-				}
+				} catch {}
 			};
 			const ledgerTimer = setInterval(ledgerPull, LEDGER_PULL_MS);
 			ledgerPull();
 
-			// One-off repair from the 1.2.x era: the Host ledger is the authority now,
-			// so the inflated local day figure is dropped in favour of a pull.
-			if (!readJSON(MIGRATED_KEY, null)) {
-				writeJSON(MIGRATED_KEY, { at: Date.now() });
-				state.fresh = true;
-				ledgerPull();
-			}
-
-			// The first build can seed the day figure and push it to the Host, so it runs
-			// only once everything it calls is initialised.
+			// The first build runs only once everything it calls is initialised.
 			resubscribe();
 			publish();
 

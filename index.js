@@ -95,9 +95,12 @@ export function apply(ctx) {
         handler: async (req, res) => {
           let method = ''
           try {
-            // Same boundary the Web and Desktop shells use: rejects anything that
-            // did not arrive through an authenticated app session.
-            const rejection = webCtx.connection.requestRejection(req)
+            // DSH 0.2.x exposed an explicit hop check; 0.3+ moved admission into
+            // webServer.register (default policy is `required`), so the guard is
+            // only called when the service still provides it.
+            const rejection = typeof webCtx.connection?.requestRejection === 'function'
+              ? webCtx.connection.requestRejection(req)
+              : undefined
             if (rejection !== undefined) {
               respond(res, rejection, { error: rejection === 401 ? 'authentication required' : 'request rejected' })
               return

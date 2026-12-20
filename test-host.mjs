@@ -13,7 +13,13 @@ const localStorage = {
   setItem: (k, v) => store.set(k, String(v)),
   removeItem: (k) => store.delete(k),
 };
-const fetchStub = async () => ({ ok: false, status: 404, json: async () => ({}) });
+// Every GET fails by default: a Host without the ledger route.
+const fetchState = { status: 404, body: {} };
+const fetchStub = async () => ({
+  ok: fetchState.status >= 200 && fetchState.status < 300,
+  status: fetchState.status,
+  json: async () => fetchState.body,
+});
 const documentStub = {
   getElementById: () => null,
   querySelectorAll: () => [],
@@ -21,6 +27,7 @@ const documentStub = {
   head: { appendChild() {} },
 };
 const ReactStub = { createElement: () => ({}), useSyncExternalStore: () => ({}), useCallback: (f) => f, useEffect() {} };
+const flush = () => new Promise((r) => setTimeout(r, 5));
 
 function makeWorld(sharedStore, opts = {}) {
   const ls = sharedStore
@@ -30,17 +37,11 @@ function makeWorld(sharedStore, opts = {}) {
         removeItem: (k) => sharedStore.delete(k),
       }
     : localStorage;
-  let mod = null;
-  // Every world but the migration case starts as an already-upgraded install.
-  if (!opts.migrate && !ls.getItem("dsh.token-float.migrated.v3")) {
-    ls.setItem("dsh.token-float.migrated.v3", JSON.stringify({ at: 0 }));
-  }
-  // Unless a case asks otherwise, pretend this page already observed the chat, so
-  // the first real frame is growth rather than unexplained history.
-  if (opts.seen !== false && !ls.getItem("dsh.token-float.seen.v1")) {
-    ls.setItem("dsh.token-float.seen.v1", JSON.stringify({ s1: { observed: true, at: NOW, tok: { miss: 0, hit: 0, write: 0, out: 0 }, host: 0, day: "2026-11-10" } }));
+  if (opts.day !== undefined && !ls.getItem("dsh.token-float.day.v1")) {
+    ls.setItem("dsh.token-float.day.v1", JSON.stringify(opts.day));
   }
   const windowStub = { __ModuleLoader__: { load: (m) => { mod = m; } }, localStorage: ls };
+  let mod = null;
   new Function("window", "document", "fetch", "require", SRC)(windowStub, documentStub, fetchStub, (id) => ReactStub);
   if (!mod || mod.id !== "dsh-token-float") throw new Error("module not loaded");
 
@@ -73,19 +74,20 @@ function makeWorld(sharedStore, opts = {}) {
 
 const snap = (world) => { world.meter.refresh(); return world.meter.getSnapshot(); };
 const brief = (s) => ({ total: s.total, cost: Number(s.cost.toFixed(4)), today: Number(s.today.toFixed(4)), model: s.model.name, running: s.running, lastTurn: s.lastTurn });
-
 const results = {};
 
-// A: no contextTimeline -> local estimate, 1M uncached at Tuesday peak
+// A: no contextTimeline -> local session estimate only; "today" is not accrued in the page.
 {
   NOW = PEAK;
+  fetchState.status = 404; fetchState.body = {};
   const w = makeWorld(new Map());
   w.tokenUsage = { uncachedInputTokens: 1e6, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0 };
-  results.A_local_fallback = brief(snap(w));
+  results.A_local_estimate = brief(snap(w));
+  results.A_today_zero_without_host = w.meter.getSnapshot().today;
   w.disposers.forEach((d) => d());
 }
 
-// B: Host attribution wins, mixed peak/off, pro model (shared localStorage for D/F)
+// B: Host attribution wins, mixed peak/off, pro model (shared localStorage for D/E/F).
 const shared = new Map();
 let worldB;
 {
@@ -97,7 +99,7 @@ let worldB;
   results.B_host_attribution = brief(snap(w));
 }
 
-// C: Host fold lags the live totals -> fall back even though a timeline exists
+// C: Host fold lags the live totals -> session readout falls back to live tokens.
 {
   NOW = PEAK;
   const w = makeWorld(new Map());
@@ -107,20 +109,18 @@ let worldB;
   w.disposers.forEach((d) => d());
 }
 
-// D: same Host figure at an off-peak wall clock must not re-price
+// D: same Host figure at an off-peak wall clock must not re-price.
 {
   NOW = OFF;
   results.D_same_figure_offpeak_clock = brief(snap(worldB));
 }
 
-// E: a Host delta while running books today and settles lastTurn
+// E: a Host delta while running settles lastTurn.
 {
   NOW = OFF;
   worldB.running = true;
   worldB.status.set("s1", { running: true });
-  snap(worldB); // a turn starts: the mark is taken at the pre-turn figure
-  worldB.timeline = { cost: { deepseek: { "deepseek-v4-pro": { peak: { uncached: 1e6 }, off: { cacheRead: 1e6, output: 1e6, output_extra: 0 } } } } };
-  // grow by exactly 1.0 CNY worth of pro off-peak output: 1.0 / 13.5 * 1e6 tokens
+  snap(worldB);
   const extra = Math.round((1 / 13.5) * 1e6);
   worldB.timeline = { cost: { deepseek: { "deepseek-v4-pro": { peak: { uncached: 1e6 }, off: { cacheRead: 1e6, output: 1e6 + extra } } } } };
   worldB.tokenUsage = { uncachedInputTokens: 1e6, cacheReadTokens: 1e6, outputTokens: 1e6 + extra, cacheWriteTokens: 0 };
@@ -130,19 +130,19 @@ let worldB;
   results.E_turn_settled = brief(snap(worldB));
 }
 
-// F: reload the page with the same storage -> no double seeding
+// F: reload the page with the same storage -> same session figure, no double count.
 {
   NOW = OFF;
   worldB.disposers.forEach((d) => d());
   const w2 = makeWorld(shared);
   w2.tokenUsage = { uncachedInputTokens: 1e6, cacheReadTokens: 1e6, outputTokens: 1e6 + Math.round((1 / 13.5) * 1e6), cacheWriteTokens: 0 };
   w2.timeline = worldB.timeline;
-  results.F_reload_no_double_seed = brief(snap(w2));
-  results.storage_day = JSON.parse(shared.get("dsh.token-float.day.v1"));
+  results.F_reload = brief(snap(w2));
+  results.storage_day = shared.get("dsh.token-float.day.v1") ? JSON.parse(shared.get("dsh.token-float.day.v1")) : null;
   w2.disposers.forEach((d) => d());
 }
 
-// G: two models in one session -> dominant name plus count; and an empty cost map
+// G: two models in one session -> dominant name plus count; and an empty cost map.
 {
   NOW = PEAK;
   const w = makeWorld(new Map());
@@ -154,17 +154,17 @@ let worldB;
   w.disposers.forEach((d) => d());
 }
 
-// H: a session that predates today books only its growth (token path)
+// H: token path across days keeps pricing only live growth.
 {
   NOW = PEAK;
-  const store = new Map();
-  const w1 = makeWorld(store);
+  const s = new Map();
+  const w1 = makeWorld(s);
   w1.tokenUsage = { uncachedInputTokens: 1e6, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0 };
   results.H_day1 = brief(snap(w1));
   w1.disposers.forEach((d) => d());
 
   NOW = Date.parse("2026-11-11T10:00:00+08:00");
-  const w2 = makeWorld(store);
+  const w2 = makeWorld(s);
   w2.tokenUsage = { uncachedInputTokens: 1e6, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0 };
   results.H_next_day_unchanged = brief(snap(w2));
   w2.tokenUsage = { uncachedInputTokens: 2e6, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0 };
@@ -172,44 +172,18 @@ let worldB;
   w2.disposers.forEach((d) => d());
 }
 
-// L: a chat this page has never observed contributes nothing on first sight
+// I: Host path across days.
 {
   NOW = PEAK;
-  const w = makeWorld(new Map(), { seen: false });
-  w.tokenUsage = { uncachedInputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0 };
-  results.L_empty_frame = brief(snap(w));
-  w.tokenUsage = { uncachedInputTokens: 5e6, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0 };
-  results.L_unseen_history = brief(snap(w));
-  w.tokenUsage = { uncachedInputTokens: 6e6, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0 };
-  results.L_unseen_growth = brief(snap(w));
-  w.disposers.forEach((d) => d());
-}
-
-// M: a legacy all-zero record in storage must not resurrect a chat's whole history
-{
-  NOW = PEAK;
-  const store = new Map();
-  store.set("dsh.token-float.migrated.v3", JSON.stringify({ at: NOW }));
-  store.set("dsh.token-float.seen.v1", JSON.stringify({ s1: { at: NOW, tok: { miss: 0, hit: 0, write: 0, out: 0 }, host: 0, day: "2026-11-10" } }));
-  const w = makeWorld(store, { seen: false });
-  w.tokenUsage = { uncachedInputTokens: 5e6, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0 };
-  results.M_dirty_seen = brief(snap(w));
-  w.disposers.forEach((d) => d());
-}
-
-
-// I: same rule on the Host path
-{
-  NOW = PEAK;
-  const store = new Map();
-  const w1 = makeWorld(store);
+  const s = new Map();
+  const w1 = makeWorld(s);
   w1.tokenUsage = { uncachedInputTokens: 1e6, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0 };
   w1.timeline = { cost: { deepseek: { "deepseek-v4-pro": { peak: { uncached: 1e6 } } } } };
   results.I_day1 = brief(snap(w1));
   w1.disposers.forEach((d) => d());
 
   NOW = Date.parse("2026-11-11T10:00:00+08:00");
-  const w2 = makeWorld(store);
+  const w2 = makeWorld(s);
   w2.tokenUsage = { uncachedInputTokens: 1e6, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0 };
   w2.timeline = { cost: { deepseek: { "deepseek-v4-pro": { peak: { uncached: 1e6 } } } } };
   results.I_next_day_unchanged = brief(snap(w2));
@@ -219,24 +193,26 @@ let worldB;
   w2.disposers.forEach((d) => d());
 }
 
-// J: the 1.3.0 migration drops an inflated day without booking the history again
+// J: a stale inflated local day figure is repaired by an authoritative Host pull.
 {
   NOW = PEAK;
-  const store = new Map();
-  store.set("dsh.token-float.day.v1", JSON.stringify({ date: "2026-11-10", cost: 94, seeded: { s1: 94 } }));
-  const w = makeWorld(store, { migrate: true });
-  w.tokenUsage = { uncachedInputTokens: 1e6, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0 };
-  w.timeline = { cost: { deepseek: { "deepseek-flash": { peak: { uncached: 1e6 } } } } };
-  results.J_migration = brief(snap(w));
-  results.J_storage = JSON.parse(store.get("dsh.token-float.day.v1"));
+  fetchState.status = 200;
+  fetchState.body = { ok: true, authoritative: true, days: { "2026-11-10": 7.5 } };
+  const s = new Map();
+  s.set("dsh.token-float.day.v1", JSON.stringify({ date: "2026-11-10", cost: 94, seeded: { s1: 94 } }));
+  const w = makeWorld(s);
+  await flush();
+  results.J_stale_day_repaired = brief(snap(w));
+  results.J_storage = JSON.parse(s.get("dsh.token-float.day.v1"));
   w.disposers.forEach((d) => d());
+  fetchState.status = 404; fetchState.body = {};
 }
 
-// K: crossing between Host and token paths must not double-book
+// K: crossing between Host and token paths must not double-count.
 {
   NOW = PEAK;
-  const store = new Map();
-  const w = makeWorld(store);
+  const s = new Map();
+  const w = makeWorld(s);
   w.tokenUsage = { uncachedInputTokens: 1e6, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0 };
   w.timeline = { cost: { deepseek: { "deepseek-flash": { peak: { uncached: 1e6 } } } } };
   results.K_host = brief(snap(w));
@@ -246,6 +222,74 @@ let worldB;
   results.K_local_growth = brief(snap(w));
   w.timeline = { cost: { deepseek: { "deepseek-flash": { peak: { uncached: 1e6, output: 1e6 } } } } };
   results.K_host_back = brief(snap(w));
+  w.disposers.forEach((d) => d());
+}
+
+// L: an unpopulated first frame does not anchor the session as zero.
+{
+  NOW = PEAK;
+  const w = makeWorld(new Map());
+  w.tokenUsage = { uncachedInputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0 };
+  results.L_empty_frame = brief(snap(w));
+  w.tokenUsage = { uncachedInputTokens: 5e6, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0 };
+  results.L_unseen_history = brief(snap(w));
+  w.tokenUsage = { uncachedInputTokens: 6e6, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0 };
+  results.L_unseen_growth = brief(snap(w));
+  w.disposers.forEach((d) => d());
+}
+
+// M: "today" follows the Host ledger; local growth never touches it.
+{
+  NOW = PEAK;
+  fetchState.status = 200;
+  fetchState.body = { ok: true, authoritative: true, days: { "2026-11-10": 7.5 } };
+  const s = new Map();
+  const w = makeWorld(s);
+  await flush();
+  w.tokenUsage = { uncachedInputTokens: 1e6, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0 };
+  results.M_host_ledger = brief(snap(w));
+  w.tokenUsage = { uncachedInputTokens: 2e6, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0 };
+  results.M_local_growth_ignored = brief(snap(w));
+  // Host never dropped: no local booking means today stays at the Host figure.
+  results.M_today_after_growth = w.meter.getSnapshot().today;
+  w.disposers.forEach((d) => d());
+  // A lower Host figure wins as well (repairs a previously inflated page).
+  fetchState.body = { ok: true, authoritative: true, days: { "2026-11-10": 3.2 } };
+  const w2 = makeWorld(s);
+  await flush();
+  results.M_lower_host_value = brief(snap(w2));
+  w2.disposers.forEach((d) => d());
+  // Non-authoritative 200 payloads (older Host) are ignored.
+  fetchState.body = { ok: true, days: { "2026-11-10": 1.0 } };
+  const w3 = makeWorld(s);
+  await flush();
+  results.M_non_authoritative_ignored = brief(snap(w3));
+  w3.disposers.forEach((d) => d());
+  fetchState.status = 404; fetchState.body = {};
+}
+
+// N: when the Host is unreachable the last known Host figure is kept, never accrued locally.
+{
+  NOW = PEAK;
+  fetchState.status = 500;
+  fetchState.body = {};
+  const s = new Map();
+  s.set("dsh.token-float.day.v1", JSON.stringify({ date: "2026-11-10", cost: 2.18 }));
+  const w = makeWorld(s);
+  await flush();
+  w.tokenUsage = { uncachedInputTokens: 1e6, outputTokens: 1e6, cacheReadTokens: 0, cacheWriteTokens: 0 };
+  results.N_host_down_keeps_last = brief(snap(w));
+  w.disposers.forEach((d) => d());
+  fetchState.status = 404; fetchState.body = {};
+}
+
+// O: a new Beijing day resets the cached figure until the Host reports the new day.
+{
+  NOW = PEAK;
+  const s = new Map();
+  s.set("dsh.token-float.day.v1", JSON.stringify({ date: "2026-11-09", cost: 50 }));
+  const w = makeWorld(s);
+  results.O_new_day_reset = brief(snap(w));
   w.disposers.forEach((d) => d());
 }
 

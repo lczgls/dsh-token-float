@@ -59,7 +59,7 @@
 - **峰谷拆分优先问宿主，拿不到才退回增量估算。** 装了 `dsh-context` 时，它发布的 `contextTimeline.cost` 已经把 token 按「这次请求实际发生在哪个时段」分进 `peak` / `off` 两个桶，这里直接按桶乘对应时段单价——跨越 12:00 / 14:00 / 18:00 的会话不会再被整段算成同一档。没有这个投影、或者它的折叠还落后于 `tokenUsage` 的实时汇总时，退回原来的增量计价：每次投影推来新用量就按「此刻所处时段」记一笔，页面打开前已有的历史按打开时的时段一次性定价。
 - **单价始终是本地的 `PRICING` 表（CNY）**，宿主那份美元报价不参与计算，所以金额口径和以前一样，只是峰谷归属更准。
 - **模型档位**优先看宿主实际计费了哪些模型（`peak/off` 桶按 model 分组）；一个会话里换过模型时显示占比最大的那个，后面标 `+1`。宿主没有这份数据时退回 `modelSelection` 投影（`deepseek-flash` / `deepseek-v4-pro`）。
-- **「今日已用」= 今天的会话日志 × 峰谷价，由宿主重算**（1.3.3 起）：浏览器不再累加、也不再上报，只 `GET` 宿主算好的数。1.2.x 那套「每会话跨页面已记账边界」（`localStorage` 的 `seen`）退居兜底，只在宿主路由不可用时用于本地估算，正常路径下不参与。为什么改、怎么算、怎么手动重算，见下文「今日已用由宿主从会话日志重算」。
+- **「今日已用」= 今天的会话日志 × 峰谷价，由宿主重算**（1.3.3 起）：浏览器不再累加、也不再上报，只 `GET` 宿主算好的数。1.3.5 起彻底删掉 1.2.x 那套「每会话已记账边界」（`localStorage` 的 `seen`）本地兜底——宿主不可用时显示最后一次拿到的数，**绝不在页面里累加**。为什么改、怎么算、怎么手动重算，见下文「今日已用由宿主从会话日志重算」。
 - **「上一轮」**：会话从「生成中」转为空闲时，结算这一轮新增的金额。
 - 需要别的价（第三方中转、自定义模型）可在「价目表 → 改手动」里填单价并选 CNY/USD；默认「跟随内置」。
 
@@ -91,7 +91,7 @@ const result = await account.getBalance({ version, locale, timezoneOffsetSeconds
 - 60s 一次，展开/折叠都刷新；失败时保留上一次的数字，未登录或上游失败则置空（不显示假余额）。
 - 币种跟返回结果走（有 `CNY` 就用 `CNY`，否则 `USD`），不写死。
 
-## 「今日已用」由宿主从会话日志重算（1.3.3 起）
+## 「今日已用」由宿主从会话日志重算（1.3.3 起，1.3.5 起无客户端兜底）
 
 1.3.2 及以前，「今日已用」是**浏览器累加、再 POST 回磁盘**的。这套做法连续出过三次虚高：
 
@@ -99,7 +99,7 @@ const result = await account.getBalance({ version, locale, timezoneOffsetSeconds
 2. 跨天再打开几天前的老会话，把「边界以来的全部增长」一次性记进今天；
 3. 多标签 / 多设备各自记账再 `Math.max` 合并，只增不减——一个虚高值会一直顶在那里，任何修复都压不回去。
 
-1.3.3 改成**宿主权威**：账本只由 Host 侧从会话日志重算并**覆盖**，客户端只读，不再写。
+1.3.3 改成**宿主权威**：账本只由 Host 侧从会话日志重算并**覆盖**，客户端只读，不再写。1.3.5 把客户端残留的本地累加逻辑（`seen` 边界、`book/markSeen`）也整段删掉了：`day.cost` 只接受 Host 的权威应答（`authoritative: true`），Host 不可用时保留上次已知值。根因是 DSH 0.3.0 删除了 `connection.requestRejection`，旧 `index.js` 的 Host 路由一律 500，客户端便悄悄退回本地累加，把今天的 7 元多记成 32 元——所以这一层兜底本身就是隐患，不再保留。
 
 ```
 GET  /dsh-token-float-api/ledger   → { ok, authoritative: true, days: { "2026-11-29": 1.98, … } }
@@ -124,7 +124,7 @@ POST /dsh-token-float-api/ledger   → { ok, authoritative: true, days }   ← �
   * * * * * /usr/bin/node ~/.dsh/profiles/web/plugins/dsh-token-float/recalc.mjs --days 2 --quiet >> ~/.dsh/dsh-token-float/recalc.log 2>&1
   ```
 
-- **客户端**：每 15 秒 `GET` 一次，拿到就以它为准（连更低的值也采纳）；不再 `POST`。`GET` 失败时退回本地估算，只影响「本会话」那一栏的实时数字，不进「今日已用」。
+- **客户端**：每 15 秒 `GET` 一次，拿到就以它为准（连更低的值也采纳）；不再 `POST`。`GET` 失败 / 返回非 `authoritative` 时保留上次缓存的数字，**不退回本地估算**——本地估算只用于「本会话」那一栏的实时数字。旧版留下的 `seen` 键不再读取。
 - **升级注意**：`index.js` 是新版才算「宿主权威」。老 Host 的 `GET` 只读文件、不重算，装完要**重启一次 DSH**（见下文「安装」第 3 步）。
 - 这是**「按本机观测」的账**：只统计这台机器日志里的量，不是 DeepSeek 账单；和真余额对得上是因为价目表同样按官方峰谷价。多台机器共用同一个 `~/.dsh` 时，日志目录并入即合并。
 
@@ -137,7 +137,7 @@ POST /dsh-token-float-api/ledger   → { ok, authoritative: true, days }   ← �
 
 不知道是哪个，就看 `~/.dsh/profiles/` 下哪个目录里有 `package.json` 和 `cordis.patch.yml`，或者看正在用的那个有没有 `node_modules`。
 
-> 兼容性：1.3.4 起适配 DSH 0.3.0 —— `uiSession.sessionStatus` 在 0.3.0 是需要显式注入的独立服务，`client.js` 的 `inject` 已声明 `uiSession.sessionStatus`（不声明的话 0.3.0 下读数会静默不出现）。
+> 兼容性：1.3.4 起适配 DSH 0.3.0 —— `uiSession.sessionStatus` 在 0.3.0 是需要显式注入的独立服务，`client.js` 的 `inject` 已声明 `uiSession.sessionStatus`（不声明的话 0.3.0 下读数会静默不出现）。1.3.5 起再补一处：DSH 0.3.0 删掉了 `connection.requestRejection`，Host 路由改由 `WebRoute` 默认的 `auth: 'required'` 鉴权，`index.js` 不再调用该方法（旧版 Host 的 `requestRejection` 仍兼容），否则账本路由 500、页面只能退回本地估算。
 
 ### 1. 放进 profile（不用 pnpm，手搓链接最省事）
 
@@ -259,7 +259,7 @@ ctx.slots.inject("plugins.bundle.config", () =>
 | `client.js`（界面、读数、计价、余额、账本同步、设置页） | 刷新页面即可，不用重启 |
 | `package.json`（`dsh.bundle` / `dsh.client.inject`） | 宿主在启动时读包元数据；改完刷新页面，若不生效就重启 DSH |
 | `cordis.patch.yml`（包自带的清单） | 同上 |
-| `index.js` / `recalc.mjs`（账本路由与重算） | 要重启 DSH 宿主；没重启时老 Host 的 `GET` 只读不重算，读数会停在最后一次写入值，客户端探测到 404 则退回本地估算 |
+| `index.js` / `recalc.mjs`（账本路由与重算） | 要重启 DSH 宿主；没重启时老 Host 的 `GET` 只读不重算，读数会停在最后一次写入值（客户端只显示上次已知的 Host 数字，不再本地累加） |
 
 > 从「profile 手写 insert」迁到「bundle 自带 patch」之后，插件页里那一行要等宿主**重启一次**才变成 **Running**：新增的 loader 行在启动时才真正启用。重建后实测重启即恢复（`Components: 1 total · 1 running`），同时侧边栏读数、余额、账本路由三项一起生效。
 
@@ -270,4 +270,4 @@ ctx.slots.inject("plugins.bundle.config", () =>
 - 侧边栏收成 56px 窄条时（槽位传入 `wide === false`），只显示金额。
 - 颜色用 DSH 自己的设计令牌（`--dsw-alias-label-primary/secondary`、`--dsw-alias-state-business-primary`、`--dsw-alias-border-l3`），跟随主题。
 - 没有新增任何模型可见内容（工具、提示词、上下文）——插件对模型完全不存在。
-- 只新增了一条 Host 路由 `/dsh-token-float-api/ledger`，走 `webServer.register` + `connection.requestRejection` 校验，与 DSH 自己的接口同一道身份边界；写盘目标是 `~/.dsh/dsh-token-float/ledger.json`，原子写（临时文件 + rename）。
+- 只新增了一条 Host 路由 `/dsh-token-float-api/ledger`，走 `webServer.register`，鉴权交给 DSH `WebRoute` 默认的 `auth: 'required'`（与 DSH 自己的接口同一道身份边界；0.3.0 已删除 `connection.requestRejection`，旧 Host 上仍会兼容调用）；写盘目标是 `~/.dsh/dsh-token-float/ledger.json`，原子写（临时文件 + rename）。
