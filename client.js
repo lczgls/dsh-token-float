@@ -1693,7 +1693,7 @@ window.__ModuleLoader__.load({
 			);
 		}
 
-		const inject = ["slots", "locale", "uiSession", "remote", "remote.account"];
+		const inject = ["slots", "locale", "uiSession", "uiSession.sessionStatus", "remote", "remote.account"];
 
 		function apply(ctx) {
 			try {

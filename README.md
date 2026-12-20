@@ -137,6 +137,8 @@ POST /dsh-token-float-api/ledger   → { ok, authoritative: true, days }   ← �
 
 不知道是哪个，就看 `~/.dsh/profiles/` 下哪个目录里有 `package.json` 和 `cordis.patch.yml`，或者看正在用的那个有没有 `node_modules`。
 
+> 兼容性：1.3.4 起适配 DSH 0.3.0 —— `uiSession.sessionStatus` 在 0.3.0 是需要显式注入的独立服务，`client.js` 的 `inject` 已声明 `uiSession.sessionStatus`（不声明的话 0.3.0 下读数会静默不出现）。
+
 ### 1. 放进 profile（不用 pnpm，手搓链接最省事）
 
 ```bash
