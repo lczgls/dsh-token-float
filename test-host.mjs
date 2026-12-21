@@ -293,5 +293,22 @@ let worldB;
   w.disposers.forEach((d) => d());
 }
 
+// P: statutory holidays are off-peak for local pricing (official rule).
+{
+  NOW = Date.parse("2027-01-01T10:00:00+08:00"); // Friday, New Year's Day
+  fetchState.status = 404; fetchState.body = {};
+  const w = makeWorld(new Map());
+  w.tokenUsage = { uncachedInputTokens: 1e6, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0 };
+  const s = snap(w);
+  results.P_holiday = { ...brief(s), peak: s.tier.peak };
+  w.disposers.forEach((d) => d());
+  NOW = Date.parse("2026-12-21T10:00:00+08:00"); // Monday, ordinary workday
+  const w2 = makeWorld(new Map());
+  w2.tokenUsage = { uncachedInputTokens: 1e6, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0 };
+  const s2 = snap(w2);
+  results.P_workday_control = { ...brief(s2), peak: s2.tier.peak };
+  w2.disposers.forEach((d) => d());
+}
+
 console.log(JSON.stringify(results, null, 2));
 process.exit(0);

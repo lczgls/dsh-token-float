@@ -129,13 +129,30 @@ window.__ModuleLoader__.load({
 
 		/**
 		 * DeepSeek's published pay-as-you-go sheet, CNY per million tokens.
-		 * Peak = weekdays 09:00-12:00 and 14:00-18:00 (Asia/Shanghai); everything else
-		 * including the whole weekend bills at half the peak rate.
+		 * Peak = Beijing weekdays 09:00-12:00 and 14:00-18:00, excluding Chinese
+		 * statutory holidays; weekends (even make-up workdays) and holidays bill at
+		 * half the peak rate. See the official pricing page linked in README.
 		 */
 		const PRICING = {
 			flash: { id: "flash", name: "V4.1 Flash", peak: { hit: 0.04, miss: 2, out: 8 }, off: { hit: 0.02, miss: 1, out: 4 } },
 			pro: { id: "pro", name: "V4 Pro", peak: { hit: 0.3, miss: 9, out: 27 }, off: { hit: 0.15, miss: 4.5, out: 13.5 } }
 		};
+
+		/**
+		 * Chinese statutory holidays that fall on weekdays (State Council arrangements
+		 * for 2026/2027). The official rule exempts statutory holidays from the peak
+		 * window; keep this in sync with recalc.mjs when a new year is published.
+		 */
+		const WORKDAY_HOLIDAYS = new Set([
+			// 2026
+			"2026-01-01", "2026-01-02", "2026-02-16", "2026-02-17", "2026-02-18", "2026-02-19", "2026-02-20", "2026-02-23",
+			"2026-04-06", "2026-05-01", "2026-05-04", "2026-05-05", "2026-06-19", "2026-09-25",
+			"2026-10-01", "2026-10-02", "2026-10-05", "2026-10-06", "2026-10-07",
+			// 2027
+			"2027-01-01", "2027-02-05", "2027-02-08", "2027-02-09", "2027-02-10", "2027-02-11", "2027-02-12",
+			"2027-04-05", "2027-05-03", "2027-05-04", "2027-05-05", "2027-06-09", "2027-09-15",
+			"2027-10-01", "2027-10-04", "2027-10-05", "2027-10-06", "2027-10-07"
+		]);
 
 		function modelKind(modelId) {
 			const id = String(modelId ?? "").toLowerCase();
@@ -151,10 +168,12 @@ window.__ModuleLoader__.load({
 			return { day, minute, weekday: (day + 3) % 7 };
 		}
 
-		/** Peak-ness of a Beijing local day/minute; weekends are entirely off-peak. */
+		/** Peak-ness of a Beijing local day/minute; weekends and statutory holidays are off-peak. */
 		function isPeakAt(day, minute) {
 			const weekday = (day + 3) % 7;
 			if (weekday >= 5) return false;
+			const date = new Date(day * 86400000).toISOString().slice(0, 10);
+			if (WORKDAY_HOLIDAYS.has(date)) return false;
 			return (minute >= 540 && minute < 720) || (minute >= 840 && minute < 1080);
 		}
 
@@ -424,6 +443,11 @@ window.__ModuleLoader__.load({
 			 *
 			 * Only the token attribution is taken from the Host. The money is still
 			 * computed here with our own CNY table (the Host prices in USD).
+			 *
+			 * Known caveat: dsh-context buckets `peak`/`off` by weekday and time only
+			 * (no Chinese statutory holidays), so on a weekday holiday its `peak`
+			 * bucket is over-priced here. The day ledger is unaffected because
+			 * recalc.mjs applies the holiday table itself.
 			 */
 			const hostCostOf = (costMap) => {
 				if (!costMap || typeof costMap !== "object") return null;

@@ -52,14 +52,14 @@
 | `deepseek-v4-pro`（V4 Pro） | 谷价 | 0.15 | 4.5 | 13.5 |
 | | 高峰 | 0.30 | 9.0 | 27.0 |
 
-单位：元 / 百万 token。**高峰 = 工作日 09:00–12:00、14:00–18:00（北京时间），其余时间与整个周末都是谷价（半价）。** 表在 `client.js` 顶部的 `PRICING`，官方调价改这里即可。
+单位：元 / 百万 token。**高峰 = 周一至周五 09:00–12:00、14:00–18:00（北京时间），且不含中国法定节假日；其余时间（含周末、调休上班的周末与法定节假日全天）都是谷价（半价）。** 与官方定价页 `api-docs.deepseek.com/zh-cn/quick_start/pricing/` 对齐。价目表在 `client.js` 顶部的 `PRICING`，官方调价改这里即可；法定节假日名单在 `client.js` 与 `recalc.mjs` 各有一份 `WORKDAY_HOLIDAYS`（2026/2027，每年国务院公布后同步一次）。
 
 几处实现上的取舍：
 
-- **峰谷拆分优先问宿主，拿不到才退回增量估算。** 装了 `dsh-context` 时，它发布的 `contextTimeline.cost` 已经把 token 按「这次请求实际发生在哪个时段」分进 `peak` / `off` 两个桶，这里直接按桶乘对应时段单价——跨越 12:00 / 14:00 / 18:00 的会话不会再被整段算成同一档。没有这个投影、或者它的折叠还落后于 `tokenUsage` 的实时汇总时，退回原来的增量计价：每次投影推来新用量就按「此刻所处时段」记一笔，页面打开前已有的历史按打开时的时段一次性定价。
+- **峰谷拆分优先问宿主，拿不到才退回增量估算。** 装了 `dsh-context` 时，它发布的 `contextTimeline.cost` 已经把 token 按「这次请求实际发生在哪个时段」分进 `peak` / `off` 两个桶，这里直接按桶乘对应时段单价——跨越 12:00 / 14:00 / 18:00 的会话不会再被整段算成同一档。没有这个投影、或者它的折叠还落后于 `tokenUsage` 的实时汇总时，退回原来的增量计价：每次投影推来新用量就按「此刻所处时段」记一笔，页面打开前已有的历史按打开时的时段一次性定价。**已知偏差**：`dsh-context` 分桶只按周末/时段、不认中国法定节假日，所以节假日工作日的 09:00–12:00 / 14:00–18:00 里，「本会话」这一栏会按高峰价高估（「今日已用」由 `recalc.mjs` 自己算，不受影响）。
 - **单价始终是本地的 `PRICING` 表（CNY）**，宿主那份美元报价不参与计算，所以金额口径和以前一样，只是峰谷归属更准。
 - **模型档位**优先看宿主实际计费了哪些模型（`peak/off` 桶按 model 分组）；一个会话里换过模型时显示占比最大的那个，后面标 `+1`。宿主没有这份数据时退回 `modelSelection` 投影（`deepseek-flash` / `deepseek-v4-pro`）。
-- **「今日已用」= 今天的会话日志 × 峰谷价，由宿主重算**（1.3.3 起）：浏览器不再累加、也不再上报，只 `GET` 宿主算好的数。1.3.5 起彻底删掉 1.2.x 那套「每会话已记账边界」（`localStorage` 的 `seen`）本地兜底——宿主不可用时显示最后一次拿到的数，**绝不在页面里累加**。为什么改、怎么算、怎么手动重算，见下文「今日已用由宿主从会话日志重算」。
+- **「今日已用」= 今天的会话日志 × 峰谷价，由宿主重算**（1.3.3 起）：浏览器不再累加、也不再上报，只 `GET` 宿主算好的数。1.3.5 起彻底删掉 1.2.x 那套「每会话已记账边界」（`localStorage` 的 `seen`）本地兜底——宿主不可用时显示最后一次拿到的数，**绝不在页面里累加**。1.3.6 修正了重算公式：`inputTokens` 本身就是未命中输入（不再多减 `cacheReadTokens`），并补上 `compaction/summary` 调用的用量与法定节假日谷价。为什么改、怎么算、怎么手动重算，见下文「今日已用由宿主从会话日志重算」。
 - **「上一轮」**：会话从「生成中」转为空闲时，结算这一轮新增的金额。
 - 需要别的价（第三方中转、自定义模型）可在「价目表 → 改手动」里填单价并选 CNY/USD；默认「跟随内置」。
 
@@ -69,7 +69,7 @@
 |---|---|---|
 | token 明细 | `tokenUsage` 会话投影 | Host 侧 `@deepseek-ai/dsh-token-meter` 折叠整份会话日志得到的 `uncachedInputTokens / cacheReadTokens / cacheWriteTokens / outputTokens`，与界面底部状态栏的 `358M tok` 同一份数据 |
 | 上下文 | `contextPressure` 投影 | `projectedTokens / contextWindow`，下一轮请求的提示词规模占模型窗口的比例 |
-| 峰谷拆分 | `contextTimeline.cost` 投影（`dsh-context`） | `{ [provider]: { [model]: { peak?, off? } } }`，每个桶是 `{ uncached, cacheRead, cacheWrite, output }`，由 Host 折叠会话日志时按请求实际时段分桶。只有桶内总量不小于 `tokenUsage` 汇总时才采用，避免长回合里折叠落后把读数冻住 |
+| 峰谷拆分 | `contextTimeline.cost` 投影（`dsh-context`） | `{ [provider]: { [model]: { peak?, off? } } }`，每个桶是 `{ uncached, cacheRead, cacheWrite, output }`，由 Host 折叠会话日志时按请求实际时段分桶（不认法定节假日）。只有桶内总量不小于 `tokenUsage` 汇总时才采用，避免长回合里折叠落后把读数冻住 |
 | 模型档位 | `modelSelection` 投影 | `next ?? lastUsed` 的 `model` 字段；有峰谷拆分时改由桶的 model 键决定 |
 | 运行状态 | `uiSession.sessionStatus` | 生成中圆点变蓝、标题显示「生成中」 |
 | 余额 | `remote.account.getBalance` | Host 账号服务直连 DeepSeek 账号，浏览器不碰 key；返回 `{status:'ready', value:[{currency, balance}], bonusWallets:[…]}`，未登录为 `null`。60s 刷新一次 |
@@ -106,17 +106,18 @@ GET  /dsh-token-float-api/ledger   → { ok, authoritative: true, days: { "2026-
 POST /dsh-token-float-api/ledger   → { ok, authoritative: true, days }   ← 兼容旧页面，上报被忽略
 ```
 
-- **数据源**：`~/.dsh/sessions/<workspace>/<session>/session.v4.jsonl.zstd` 里每一条 `assistant/message` 记录。这个文件是**多帧追加**的 zstd 流，Node 自带的流式解压和一次性的 `zstdDecompressSync` 都只解第一帧（随后抛 `ZSTD_error_prefix_unknown`）；`recalc.mjs` 按 zstd magic（`0x28B52FFD`）切帧后逐帧解压，14 个文件约 2 秒。
-- **口径**：`usage.inputTokens` 含缓存命中，未命中 = `inputTokens - cacheReadTokens`；价格用 `client.js` 的 `PRICING`（flash 谷 0.02/1/4、峰 0.04/2/8；pro 谷 0.15/4.5/13.5、峰 0.3/9/27，元/百万 token），按每条记录的 `time` 判断北京时间峰谷（工作日 09:00–12:00、14:00–18:00 为峰）。模型名含 `pro` 按 pro 计。
+- **数据源**：`~/.dsh/sessions/<workspace>/<session>/session.v4.jsonl.zstd` 里每一条 `assistant/message` **和** `compaction/summary` 记录（只有这两类记录带 `usage`；上下文压缩摘要同样按 token 计费）。这个文件是**多帧追加**的 zstd 流，Node 自带的流式解压和一次性的 `zstdDecompressSync` 都只解第一帧（随后抛 `ZSTD_error_prefix_unknown`）；`recalc.mjs` 按 zstd magic（`0x28B52FFD`）切帧后逐帧解压，15 个文件约 2 秒。
+- **口径**：DSH 的四个用量桶互不重叠——`inputTokens` 就是**缓存未命中**输入，`cacheReadTokens` 是命中，`cacheWriteTokens` 是缓存写（DeepSeek 目前恒为 0，若出现则按未命中价计，官方无单独档位），`outputTokens` 已含 reasoning token。**未命中 = `inputTokens`，不能再减 `cacheReadTokens`**（1.3.5 及以前多减了一次，导致账本系统性少算约 13%）。价格用 `client.js` 的 `PRICING`（flash 谷 0.02/1/4、峰 0.04/2/8；pro 谷 0.15/4.5/13.5、峰 0.3/9/27，元/百万 token），按每条记录的 `time`（结算时刻，与 `dsh-context` 一致）判断北京时间峰谷（工作日 09:00–12:00、14:00–18:00 为峰，法定节假日与周末全天为谷）。模型名含 `pro` 按 pro 计，其余按 flash；`compaction/summary` 的模型在 `data.model`，`assistant/message` 在 `data.message.source.model`。
 - **写入**：直接覆盖当天数字，不再 `Math.max`；今天的日期无条件写（安静的一天就是 0）。原子写（`.recalc.tmp` + rename），其他日期原样保留。
 - **触发**：`GET` 请求时按 30 秒节流 `spawn` 一次重算（`child_process.spawn` + `unref()`，不阻塞这次请求，读到的可能是上一次的结果，15 秒内下一次 `GET` 就追上）。也可以手动或定时跑：
 
   ```bash
   node ~/.dsh/profiles/web/plugins/dsh-token-float/recalc.mjs --days 2
   node ~/.dsh/profiles/web/plugins/dsh-token-float/recalc.mjs --days 11 --dry   # 只看不写
+  node ~/.dsh/profiles/web/plugins/dsh-token-float/recalc.mjs --since 2026-11-03   # 从某天起重算（回填历史）
   ```
 
-  参数：`--days N`（重算最近 N 天，默认 2）、`--dry`（只打印）、`--loop --interval S`（常驻，每 S 秒重算）、`--file <path>`（换账本路径）、`--quiet`。
+  参数：`--days N`（重算最近 N 天，默认 2；配 `--since` 时自动覆盖到 `--since` 指定的那天）、`--since YYYY-MM-DD`（按北京日期起算）、`--dry`（只打印）、`--loop --interval S`（常驻，每 S 秒重算）、`--file <path>`（换账本路径）、`--quiet`。
 
 - **兜底定时**（可选；装了 1.3.3 的 Host 后 `GET` 已经会触发，只有页面关着时才需要）：
 
@@ -137,7 +138,7 @@ POST /dsh-token-float-api/ledger   → { ok, authoritative: true, days }   ← �
 
 不知道是哪个，就看 `~/.dsh/profiles/` 下哪个目录里有 `package.json` 和 `cordis.patch.yml`，或者看正在用的那个有没有 `node_modules`。
 
-> 兼容性：1.3.4 起适配 DSH 0.3.0 —— `uiSession.sessionStatus` 在 0.3.0 是需要显式注入的独立服务，`client.js` 的 `inject` 已声明 `uiSession.sessionStatus`（不声明的话 0.3.0 下读数会静默不出现）。1.3.5 起再补一处：DSH 0.3.0 删掉了 `connection.requestRejection`，Host 路由改由 `WebRoute` 默认的 `auth: 'required'` 鉴权，`index.js` 不再调用该方法（旧版 Host 的 `requestRejection` 仍兼容），否则账本路由 500、页面只能退回本地估算。
+> 兼容性：1.3.4 起适配 DSH 0.3.0 —— `uiSession.sessionStatus` 在 0.3.0 是需要显式注入的独立服务，`client.js` 的 `inject` 已声明 `uiSession.sessionStatus`（不声明的话 0.3.0 下读数会静默不出现）。1.3.5 起再补一处：DSH 0.3.0 删掉了 `connection.requestRejection`，Host 路由改由 `WebRoute` 默认的 `auth: 'required'` 鉴权，`index.js` 不再调用该方法（旧版 Host 的 `requestRejection` 仍兼容），否则账本路由 500、页面只能退回本地估算。1.3.6 为计费口径修正（未命中输入不再多减缓存命中、补计 `compaction/summary`、加入 2026/2027 法定节假日谷价），并新增 `recalc.mjs --since` 回填历史。
 
 ### 1. 放进 profile（不用 pnpm，手搓链接最省事）
 

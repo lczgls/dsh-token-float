@@ -8,8 +8,9 @@
  * to keep the largest of those figures. That is how "today" drifted to 12 when
  * the real spend was 1.6.
  *
- * The Session logs are the ground truth: every `assistant/message` record
- * carries the usage it was billed for. Summing those at the official
+ * The Session logs are the ground truth: every `assistant/message` record and
+ * every `compaction/summary` record carries the usage it was billed for.
+ * Summing those at the official
  * peak/off-peak table gives the day's real cost, independent of tabs, reloads
  * and page lifetimes. This module is used by the Host route (on demand) and by
  * the CLI (cron fallback):
@@ -34,6 +35,23 @@ export const LEDGER_PATH = join(homedir(), '.dsh', 'dsh-token-float', 'ledger.js
 const BEIJING_MS = 8 * 60 * 60 * 1000
 const DAY_MS = 24 * 60 * 60 * 1000
 
+/**
+ * Chinese statutory holidays that fall on Beijing weekdays. The official rule
+ * is "Monday-Friday, excluding Chinese statutory holidays"; weekends (including
+ * make-up workdays) are always off-peak. Keep this list in sync with
+ * `client.js` when the State Council publishes a new year's arrangement.
+ */
+export const WORKDAY_HOLIDAYS = new Set([
+  // 2026
+  '2026-01-01', '2026-01-02', '2026-02-16', '2026-02-17', '2026-02-18', '2026-02-19', '2026-02-20', '2026-02-23',
+  '2026-04-06', '2026-05-01', '2026-05-04', '2026-05-05', '2026-06-19', '2026-09-25',
+  '2026-10-01', '2026-10-02', '2026-10-05', '2026-10-06', '2026-10-07',
+  // 2027
+  '2027-01-01', '2027-02-05', '2027-02-08', '2027-02-09', '2027-02-10', '2027-02-11', '2027-02-12',
+  '2027-04-05', '2027-05-03', '2027-05-04', '2027-05-05', '2027-06-09', '2027-09-15',
+  '2027-10-01', '2027-10-04', '2027-10-05', '2027-10-06', '2027-10-07'
+])
+
 /** Same CNY table the sidebar uses: 元 per million tokens, per tier. */
 export const PRICES = {
   flash: { peak: { hit: 0.04, miss: 2, out: 8 }, off: { hit: 0.02, miss: 1, out: 4 } },
@@ -52,11 +70,12 @@ export function dayStartMs(day) {
   return Date.parse(day + 'T00:00:00+08:00')
 }
 
-/** Peak window: Beijing weekdays 09:00-12:00 and 14:00-18:00. */
+/** Peak window: Beijing weekdays 09:00-12:00 and 14:00-18:00, excluding statutory holidays. */
 export function isPeakMs(ms) {
   const date = new Date(ms + BEIJING_MS)
   const weekday = date.getUTCDay()
   if (weekday === 0 || weekday === 6) return false
+  if (WORKDAY_HOLIDAYS.has(beijingDay(ms))) return false
   const minute = date.getUTCHours() * 60 + date.getUTCMinutes()
   return (minute >= 540 && minute < 720) || (minute >= 840 && minute < 1080)
 }
@@ -66,9 +85,12 @@ export function modelKind(model) {
 }
 
 /**
- * `inputTokens` counts every prompt token; `cacheReadTokens` is the part that
- * hit the cache. The remainder is billed at the miss price, and cache writes
- * are billed like misses (same as the sidebar's `priceAt`).
+ * DSH splits prompt usage into disjoint buckets: `inputTokens` is the uncached
+ * (miss) input, while `cacheReadTokens` / `cacheWriteTokens` are reported
+ * separately (see token-meter's `bucketsFrom` and the DeepSeek translator).
+ * So the miss count is `inputTokens` itself, never `inputTokens - cacheRead`.
+ * Cache writes are priced like misses (there is no separate official tier;
+ * DeepSeek currently reports 0 here, same as the sidebar's `priceAt`).
  */
 export function usageOf(record) {
   const usage = record && record.data && record.data.usage
@@ -76,7 +98,7 @@ export function usageOf(record) {
   const input = Number(usage.inputTokens) || 0
   const cacheRead = Number(usage.cacheReadTokens) || 0
   return {
-    miss: Math.max(0, input - cacheRead),
+    miss: input,
     hit: cacheRead,
     write: Number(usage.cacheWriteTokens) || 0,
     out: Number(usage.outputTokens) || 0
@@ -155,22 +177,32 @@ async function scanFile(file, totals, sinceMs) {
   for (const part of parts) {
     for (const line of part.toString('utf8').split('\n')) {
       // Cheap pre-filter: JSON.parse on every tool frame costs far more than this.
-      if (!line.includes('"assistant/message"')) continue
+      // These are the only two record types with a billed `usage` payload
+      // (`assistant/attempt` and title requests carry none), so compaction
+      // summaries must be counted too.
+      const isMessage = line.includes('"assistant/message"')
+      const isCompaction = line.includes('"compaction/summary"')
+      if (!isMessage && !isCompaction) continue
       let record
       try {
         record = JSON.parse(line)
       } catch {
         continue
       }
-      if (!record || record.type !== 'assistant/message') continue
+      if (!record || (record.type !== 'assistant/message' && record.type !== 'compaction/summary')) continue
       const time = Number(record.time)
       if (!Number.isFinite(time) || time < sinceMs) continue
       const cell = totals.get(beijingDay(time))
       if (!cell) continue
       const usage = usageOf(record)
       if (!usage) continue
-      const source = record.data && record.data.message && record.data.message.source
-      cell.cost += costOfUsage(usage, isPeakMs(time), modelKind(source && source.model))
+      // `assistant/message` puts the model under message.source; compaction
+      // summaries put it directly on data.model.
+      const model =
+        record.type === 'compaction/summary'
+          ? record.data && record.data.model
+          : record.data && record.data.message && record.data.message.source && record.data.message.source.model
+      cell.cost += costOfUsage(usage, isPeakMs(time), modelKind(model))
       cell.records += 1
     }
   }
@@ -236,7 +268,12 @@ async function main() {
     const index = args.indexOf('--' + name)
     return index >= 0 && index + 1 < args.length ? args[index + 1] : fallback
   }
-  const days = Math.max(1, Number(valueOf('days', 2)) || 2)
+  const sinceArg = String(valueOf('since', '') || '')
+  const sinceMs = /^\d{4}-\d{2}-\d{2}$/.test(sinceArg) ? dayStartMs(sinceArg) : undefined
+  const sinceDays = Number.isFinite(sinceMs)
+    ? Math.max(1, Math.floor((dayStartMs(beijingDay(Date.now())) - sinceMs) / DAY_MS) + 1)
+    : 0
+  const days = Math.max(1, Number(valueOf('days', 2)) || 2, sinceDays)
   const interval = Math.max(5, Number(valueOf('interval', 60)) || 60) * 1000
   const dry = args.includes('--dry')
   const loop = args.includes('--loop')
@@ -244,7 +281,7 @@ async function main() {
   const file = valueOf('file', LEDGER_PATH)
 
   const run = async () => {
-    const { days: values, scanned, records } = await computeDays({ days })
+    const { days: values, scanned, records } = await computeDays({ days, sinceMs })
     const written = dry ? values : await mergeInto(file, values)
     if (!quiet) {
       console.log(
