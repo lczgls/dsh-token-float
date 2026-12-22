@@ -20,6 +20,8 @@ window.__ModuleLoader__.load({
 		const DAY_KEY = "dsh.token-float.day.v1";
 		/** Host route that keeps the same per-day figure on disk (404 on older Hosts). */
 		const LEDGER_ROUTE = "/dsh-token-float-api/ledger";
+		/** Host route that stores the "poor mode" switch (run only off-peak). */
+		const POOR_ROUTE = "/dsh-token-float-api/poor-mode";
 		/** Silence after which a running turn is reported as local work, not model billing. */
 		const BURN_WINDOW_MS = 120000;
 
@@ -64,7 +66,13 @@ window.__ModuleLoader__.load({
 			configCurrency: "币种",
 			configExpanded: "默认展开明细",
 			configNote: "金额按 DeepSeek 官方峰谷价本地估算，不是账单；余额来自账号服务。",
-			configReset: "恢复默认"
+			configReset: "恢复默认",
+			configPoorMode: "穷鬼模式 · 峰价停止运行",
+			configPoorNote: "开启后：峰价时段（北京时间工作日 9–12、14–18，节假日除外）自动暂停运行并拦截新输入，谷价时段自动恢复；关闭则随时可运行。仅对 DeepSeek 计价生效。",
+			poorOff: "已关闭",
+			poorOnPeak: "峰价时段 · 已暂停",
+			poorOnOff: "谷价时段 · 运行中",
+			poorBlockReason: "穷鬼模式已开启：现在是 DeepSeek API 峰价时段，暂停运行（谷价自动恢复）"
 		};
 
 		const en = {
@@ -108,7 +116,13 @@ window.__ModuleLoader__.load({
 			configCurrency: "Currency",
 			configExpanded: "Expand details by default",
 			configNote: "Cost is estimated locally from DeepSeek's official peak/off-peak table — not a bill. Balance comes from the account service.",
-			configReset: "Reset to defaults"
+			configReset: "Reset to defaults",
+			configPoorMode: "Poor mode · pause at peak",
+			configPoorNote: "When on: runs are paused and new input is held during DeepSeek peak hours (Beijing weekdays 09:00–12:00, 14:00–18:00, holidays excluded) and resume off-peak; when off, the model runs anytime. Applies to DeepSeek pricing only.",
+			poorOff: "Off",
+			poorOnPeak: "Peak hours · paused",
+			poorOnOff: "Off-peak · running",
+			poorBlockReason: "Poor mode is on: DeepSeek API is in peak hours, runs are paused until off-peak."
 		};
 
 		/** Locale namespace of the widget copy. */
@@ -277,6 +291,68 @@ window.__ModuleLoader__.load({
 		function subscribeSettings(listener) {
 			settingsListeners.add(listener);
 			return () => settingsListeners.delete(listener);
+		}
+
+		/**
+		 * "Poor mode": run the model only when DeepSeek bills at off-peak. The
+		 * Host is the authority (it gates and parks runs at the agent boundary);
+		 * this half mirrors the switch and blocks the composer during peak hours.
+		 */
+		const poorListeners = new Set();
+		let poorState = { enabled: false, loaded: false };
+		let poorWriting = false;
+
+		function subscribePoor(listener) {
+			poorListeners.add(listener);
+			return () => poorListeners.delete(listener);
+		}
+
+		function publishPoor(patch) {
+			poorState = { ...poorState, ...patch };
+			for (const listener of poorListeners) {
+				try {
+					listener();
+				} catch {}
+			}
+		}
+
+		function pullPoor() {
+			return fetch(POOR_ROUTE, { headers: { accept: "application/json" } })
+				.then((response) => (response.ok ? response.json() : null))
+				.then((payload) => {
+					if (payload && typeof payload === "object" && typeof payload.enabled === "boolean") {
+						publishPoor({ enabled: payload.enabled, loaded: true });
+					}
+				})
+				.catch(() => {});
+		}
+
+		function setPoorEnabled(enabled) {
+			if (poorWriting) return;
+			poorWriting = true;
+			publishPoor({ enabled: enabled === true });
+			fetch(POOR_ROUTE, {
+				method: "POST",
+				headers: { "content-type": "application/json" },
+				body: JSON.stringify({ enabled: enabled === true })
+			})
+				.then((response) => (response.ok ? response.json() : null))
+				.then((payload) => {
+					if (payload && typeof payload === "object" && typeof payload.enabled === "boolean") {
+						publishPoor({ enabled: payload.enabled, loaded: true });
+					}
+				})
+				.catch(() => {})
+				.finally(() => {
+					poorWriting = false;
+				});
+		}
+
+		/** Plain status line for the settings page. */
+		function poorStatusText() {
+			if (!poorState.enabled) return t_row("poorOff");
+			const tier = tierInfo(Date.now());
+			return tier.peak ? t_row("poorOnPeak") : t_row("poorOnOff");
 		}
 
 		function loadDay() {
@@ -984,6 +1060,7 @@ window.__ModuleLoader__.load({
 		function PluginConfig(props) {
 			const [, bump] = React.useState(0);
 			React.useEffect(() => subscribeSettings(() => bump((n) => n + 1)), []);
+			React.useEffect(() => subscribePoor(() => bump((n) => n + 1)), []);
 
 			if (props && props.view === "summary") return h("span", null, t_row("configSummary"));
 
@@ -1086,6 +1163,21 @@ window.__ModuleLoader__.load({
 						onChange: (event) => writeSettings({ expanded: event.target.checked })
 					})
 				),
+				line(
+					"poorMode",
+					t_row("configPoorMode"),
+					h(
+						"div",
+						{ style: { display: "inline-flex", alignItems: "center", gap: 8 } },
+						h("span", { style: { fontSize: 11, color: dim } }, poorStatusText()),
+						h("input", {
+							type: "checkbox",
+							checked: poorState.enabled,
+							onChange: (event) => setPoorEnabled(event.target.checked)
+						})
+					)
+				),
+				h("div", { style: { fontSize: 11, color: dim, lineHeight: 1.5, marginTop: 8 } }, t_row("configPoorNote")),
 				h(
 					"div",
 					{ style: { display: "flex", alignItems: "center", justifyContent: "space-between", gap: 16, marginTop: 14 } },
@@ -1620,6 +1712,80 @@ window.__ModuleLoader__.load({
 				// A broken meter must never take the sidebar down with it.
 				try {
 					console.error("[token-float]", error);
+				} catch {}
+			}
+			try {
+				// Poor mode: mirror the Host switch and block the composer during peak.
+				ctx.effect(() => {
+					const timer = window.setInterval(pullPoor, 15000);
+					pullPoor();
+					return () => window.clearInterval(timer);
+				}, "token-float: poor mode status");
+				ctx.inject(["conversation", "sessions"], (scope) => {
+					scope.effect(() => {
+						const conversation = scope.get("conversation");
+						const sessions = scope.get("sessions");
+						const blocks = conversation && conversation.blocks;
+						if (!blocks || !sessions || !sessions.list) return () => {};
+						const blocked = new Map();
+						const sync = () => {
+							const active = poorState.enabled && tierInfo(Date.now()).peak;
+							let ids = [];
+							try {
+								ids = sessions.list.getSnapshot().ids || [];
+							} catch {
+								ids = [];
+							}
+							const reason = active ? t_row("poorBlockReason") : "";
+							const current = new Set(ids);
+							// Drop blocks we no longer own (turned off, off-peak, or locale change).
+							for (const [id, previous] of [...blocked]) {
+								const keep = active && current.has(id);
+								if (keep && previous === reason) continue;
+								try {
+									const now = blocks.storeFor(id).getSnapshot();
+									if (now && now.reason === previous) blocks.set(id, undefined);
+								} catch {}
+								blocked.delete(id);
+							}
+							if (!active) return;
+							for (const id of ids) {
+								if (blocked.get(id) === reason) continue;
+								try {
+									blocks.set(id, { reason });
+									blocked.set(id, reason);
+								} catch {}
+							}
+						};
+						const offPoor = subscribePoor(sync);
+						let offList = () => {};
+						try {
+							if (typeof sessions.list.subscribe === "function") offList = sessions.list.subscribe(sync);
+						} catch {}
+						let offLocale = () => {};
+						try {
+							offLocale = ctx.locale.subscribe(sync);
+						} catch {}
+						const timer = window.setInterval(sync, 5000);
+						sync();
+						return () => {
+							window.clearInterval(timer);
+							offPoor();
+							try { offList(); } catch {}
+							try { offLocale(); } catch {}
+							for (const [id, reason] of [...blocked]) {
+								try {
+									const current = blocks.storeFor(id).getSnapshot();
+									if (current && current.reason === reason) blocks.set(id, undefined);
+								} catch {}
+							}
+							blocked.clear();
+						};
+					}, "token-float: poor mode composer blocks");
+				});
+			} catch (error) {
+				try {
+					console.error("[token-float] poor-mode", error);
 				} catch {}
 			}
 		}
