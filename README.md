@@ -138,7 +138,7 @@ POST /dsh-token-float-api/ledger   → { ok, authoritative: true, days }   ← �
 
 不知道是哪个，就看 `~/.dsh/profiles/` 下哪个目录里有 `package.json` 和 `cordis.patch.yml`，或者看正在用的那个有没有 `node_modules`。
 
-> 兼容性：1.3.4 起适配 DSH 0.3.0 —— `uiSession.sessionStatus` 在 0.3.0 是需要显式注入的独立服务，`client.js` 的 `inject` 已声明 `uiSession.sessionStatus`（不声明的话 0.3.0 下读数会静默不出现）。1.3.5 起再补一处：DSH 0.3.0 删掉了 `connection.requestRejection`，Host 路由改由 `WebRoute` 默认的 `auth: 'required'` 鉴权，`index.js` 不再调用该方法（旧版 Host 的 `requestRejection` 仍兼容），否则账本路由 500、页面只能退回本地估算。1.3.6 为计费口径修正（未命中输入不再多减缓存命中、补计 `compaction/summary`、加入 2026/2027 法定节假日谷价），并新增 `recalc.mjs --since` 回填历史。1.3.7 新增「穷鬼模式」：开启后峰价时段自动暂停运行、拦截新输入，谷价时段自动恢复。
+> 兼容性：1.3.4 起适配 DSH 0.3.0 —— `uiSession.sessionStatus` 在 0.3.0 是需要显式注入的独立服务，`client.js` 的 `inject` 已声明 `uiSession.sessionStatus`（不声明的话 0.3.0 下读数会静默不出现）。1.3.5 起再补一处：DSH 0.3.0 删掉了 `connection.requestRejection`，Host 路由改由 `WebRoute` 默认的 `auth: 'required'` 鉴权，`index.js` 不再调用该方法（旧版 Host 的 `requestRejection` 仍兼容），否则账本路由 500、页面只能退回本地估算。1.3.6 为计费口径修正（未命中输入不再多减缓存命中、补计 `compaction/summary`、加入 2026/2027 法定节假日谷价），并新增 `recalc.mjs --since` 回填历史。1.3.7 新增「穷鬼模式」：开启后峰价时段自动暂停运行、拦截新输入，谷价时段自动恢复。1.3.8 把开关放到侧边栏底部，并在峰价点发送时弹出确认框：取消保留草稿，确定则放行本次运行（按峰价计费）。
 
 ### 1. 放进 profile（不用 pnpm，手搓链接最省事）
 
@@ -249,23 +249,30 @@ ctx.slots.inject("plugins.bundle.config", () =>
 
 组件收到 `props.view === "summary"`（摘要）或 `"page"`（完整设置区）。
 
-## 穷鬼模式：峰价时段自动暂停
+## 穷鬼模式：峰价时段暂停 + 发送前确认
 
-设置页最下方有一行 **「穷鬼模式 · 峰价停止运行」**（开关 + 状态文字），按 DeepSeek 峰谷时段（北京时间工作日 09:00–12:00、14:00–18:00，法定节假日与周末全天谷价，见 `isPeakMs`）控制运行：
+侧边栏底部（头像/账号行上方）多了一行 **「穷鬼模式」** 开关（窄屏只显示开关），设置页最下方也保留同款开关和状态文字。按 DeepSeek 峰谷时段（北京时间工作日 09:00–12:00、14:00–18:00，法定节假日与周末全天谷价，见 `isPeakMs`）工作：
 
-- **峰价时段**：正在运行的会话会被取消并记住续跑标记（最长 10 秒内生效）；新提交的消息不会调模型，而是暂存在 Host 内存里；界面输入框变灰并显示原因（`ctx.conversation.blocks`）。
-- **谷价时段**（或关掉开关）：暂存的消息放回队列并唤醒会话；中途被暂停、没有排队消息的会话收到一条「继续刚才的工作」的续跑消息。
-- **开关是全局的**，保存在 `~/.dsh/dsh-token-float/poor-mode.json`（`{ "enabled": boolean }`），Host 是唯一权威；前端只负责镜像开关与拦截输入。
+- **峰价时段**：正在运行的会话会被取消并记住续跑标记（最长 10 秒内生效），不会继续消耗峰价 token。
+- **峰价时段点发送**：输入框仍可正常输入；点发送后弹出确认框，显示当前为峰价、当前档位和距离切到谷价的倒计时。
+  - 点 **「取消」**（或 Esc / 点遮罩）：关闭弹窗，保留草稿和附件，不发送，不请求 Host。
+  - 点 **「确定发送」**：先向 Host 请求放行本次运行（`POST /dsh-token-float-api/poor-allow`），成功后关闭弹窗并重放这次提交；本轮运行（含本轮后续所有 step）按峰价放行，不改全局开关。
+  - Host 放行失败（500、404 表示 Host 还没重启、`allowed: false`、网络异常）时弹窗保留并显示错误，不发送消息，草稿不丢。
+- **谷价时段**（或关掉开关）：不弹窗，直接发送；之前被拦截/暂存的运行自动恢复或放回队列。
+- **开关是全局的**，保存在 `~/.dsh/dsh-token-float/poor-mode.json`（`{ "enabled": boolean }`），Host 是唯一权威；前端只镜像开关。侧边栏与设置页的开关都走同一 Host 接口。
 - 仅影响「什么时候允许调模型」，不改变计价口径；对非 DeepSeek 模型按同一峰谷时段处理。
 
-Host 端新增一条路由（与账本路由同一个前缀、同一道鉴权）：
+Host 端路由（与账本路由同一个前缀、同一道鉴权）：
 
 ```
-GET  /dsh-token-float-api/poor-mode             → { ok, enabled, peak }
-POST /dsh-token-float-api/poor-mode { enabled }  → 持久化开关并立即生效
+GET  /dsh-token-float-api/poor-mode               → { ok, enabled, peak }
+POST /dsh-token-float-api/poor-mode { enabled }    → 持久化开关并立即生效
+POST /dsh-token-float-api/poor-allow { sessionId } → { ok, sessionId, allowed: true, expiresAt, enabled, peak }
 ```
 
-实现上，Host 侧监听 `agent/pre-step`：峰价时把这一步认领的消息存进 `poor.parked` 并返回 `{ kind: "reject" }`（turn 以 blocked 结束、不会发起任何模型请求）；`agent/status` 回到 idle 且已在谷价时把暂存消息放回 inbox 并调用 `followup` 唤醒；定时器每 10 秒检查一次，峰价到来时 `cancel({ kind: 'hook' }, { keepInbox: true })` 停掉正在跑的 agent，谷价到来时恢复。改动状态后**需要刷新页面**；Host 侧代码改动需重启 DSH。
+放行票据（`poor.allow`）按会话 id 保存在 Host 内存：有效期 10 分钟、单会话最多 20 次（每次带新消息的 step 消耗 1 次，无消息的 step 只要有剩余票据就放行）；`turn/end` 释放运行标记；关闭开关、进入谷价或插件卸载时清空全部票据。
+
+实现上，Host 侧监听 `agent/pre-step`：峰价时先检查该会话有没有有效票据，有就 `next()` 放行；没有则把这一步认领的消息存进 `poor.parked` 并返回 `{ kind: "reject" }`（turn 以 blocked 结束、不会发起任何模型请求）。`agent/status` 回到 idle 且已在谷价时把暂存消息放回 inbox 并调用 `followup` 唤醒；定时器每 10 秒检查一次，峰价到来时 `cancel({ kind: 'hook' }, { keepInbox: true })` 停掉没有票据的运行中 agent，谷价到来时恢复。绕过前端弹窗的入口（自动续跑、队列、定时任务）仍会被 Host 在 pre-step 拦下，等谷价恢复。前端弹窗通过 `shell.overlay` 呈现、通过 `conversation.input.left` 槽拿到会话 id 并包装 `shell.submit`。改动状态后**需要刷新页面**；Host 侧代码改动需重启 DSH。
 
 ## 改代码之后怎么生效
 

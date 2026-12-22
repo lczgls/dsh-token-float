@@ -40,7 +40,14 @@ function makeWorld(sharedStore, opts = {}) {
   if (opts.day !== undefined && !ls.getItem("dsh.token-float.day.v1")) {
     ls.setItem("dsh.token-float.day.v1", JSON.stringify(opts.day));
   }
-  const windowStub = { __ModuleLoader__: { load: (m) => { mod = m; } }, localStorage: ls };
+  const windowStub = {
+    __ModuleLoader__: { load: (m) => { mod = m; } },
+    localStorage: ls,
+    setInterval: () => 0,
+    clearInterval: () => {},
+    setTimeout: () => 0,
+    clearTimeout: () => {},
+  };
   let mod = null;
   new Function("window", "document", "fetch", "require", SRC)(windowStub, documentStub, fetchStub, (id) => ReactStub);
   if (!mod || mod.id !== "dsh-token-float") throw new Error("module not loaded");
@@ -64,6 +71,8 @@ function makeWorld(sharedStore, opts = {}) {
       current: { getSnapshot: () => binding, subscribe: () => () => {} },
       sessionStatus: { getSnapshot: () => world.status, subscribe: () => () => {} },
     },
+    // Poor-mode wiring lives in root slots / conversation; not exercised here.
+    inject: () => {},
     remote: { account: { getBalance: async () => ({ ok: false }) } },
   };
   const exportsObj = mod.factory((id) => ReactStub);

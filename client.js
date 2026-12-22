@@ -22,6 +22,8 @@ window.__ModuleLoader__.load({
 		const LEDGER_ROUTE = "/dsh-token-float-api/ledger";
 		/** Host route that stores the "poor mode" switch (run only off-peak). */
 		const POOR_ROUTE = "/dsh-token-float-api/poor-mode";
+		/** Host route that grants one confirmed peak-hours send for a Session. */
+		const POOR_ALLOW_ROUTE = "/dsh-token-float-api/poor-allow";
 		/** Silence after which a running turn is reported as local work, not model billing. */
 		const BURN_WINDOW_MS = 120000;
 
@@ -68,11 +70,21 @@ window.__ModuleLoader__.load({
 			configNote: "金额按 DeepSeek 官方峰谷价本地估算，不是账单；余额来自账号服务。",
 			configReset: "恢复默认",
 			configPoorMode: "穷鬼模式 · 峰价停止运行",
-			configPoorNote: "开启后：峰价时段（北京时间工作日 9–12、14–18，节假日除外）自动暂停运行并拦截新输入，谷价时段自动恢复；关闭则随时可运行。仅对 DeepSeek 计价生效。",
+			configPoorNote: "开启后：峰价时段（北京时间工作日 9–12、14–18，节假日除外）自动暂停运行；点击发送会先弹窗确认，确定后本次运行按峰价执行；谷价时段自动恢复；关闭则随时可运行。仅对 DeepSeek 计价生效。",
 			poorOff: "已关闭",
 			poorOnPeak: "峰价时段 · 已暂停",
 			poorOnOff: "谷价时段 · 运行中",
-			poorBlockReason: "穷鬼模式已开启：现在是 DeepSeek API 峰价时段，暂停运行（谷价自动恢复）"
+			poorSwitch: "穷鬼模式",
+			poorSwitchTitle: "穷鬼模式：峰价时段自动暂停，发送前弹窗确认；谷价自动恢复",
+			peakDialogTitle: "当前为峰价时段，是否发送？",
+			peakDialogBody: "现在发送会立即执行并消耗 token，按 DeepSeek 峰价计费（约为谷价的 2 倍）。取消会保留草稿，不会发送。",
+			peakDialogToOff: "距谷价还有",
+			peakDialogOff: "已进入谷价时段，将按谷价计费。",
+			peakDialogSend: "确定发送",
+			peakDialogSending: "正在确认…",
+			peakDialogCancel: "取消",
+			peakDialogError: "无法确认本次发送：",
+			peakDialogError404: "Host 尚未加载新的放行接口，请重启 dsh-web 后重试。"
 		};
 
 		const en = {
@@ -118,11 +130,21 @@ window.__ModuleLoader__.load({
 			configNote: "Cost is estimated locally from DeepSeek's official peak/off-peak table — not a bill. Balance comes from the account service.",
 			configReset: "Reset to defaults",
 			configPoorMode: "Poor mode · pause at peak",
-			configPoorNote: "When on: runs are paused and new input is held during DeepSeek peak hours (Beijing weekdays 09:00–12:00, 14:00–18:00, holidays excluded) and resume off-peak; when off, the model runs anytime. Applies to DeepSeek pricing only.",
+			configPoorNote: "When on: runs pause during DeepSeek peak hours (Beijing weekdays 09:00–12:00, 14:00–18:00, holidays excluded); clicking send asks first and the confirmed run proceeds at peak rates; off-peak resumes automatically; when off, the model runs anytime. Applies to DeepSeek pricing only.",
 			poorOff: "Off",
 			poorOnPeak: "Peak hours · paused",
 			poorOnOff: "Off-peak · running",
-			poorBlockReason: "Poor mode is on: DeepSeek API is in peak hours, runs are paused until off-peak."
+			poorSwitch: "Poor mode",
+			poorSwitchTitle: "Poor mode: pause at peak hours, confirm before sending; resume off-peak",
+			peakDialogTitle: "Peak hours — send anyway?",
+			peakDialogBody: "Sending now runs immediately and consumes tokens at DeepSeek peak rates (about 2× off-peak). Cancel keeps your draft and sends nothing.",
+			peakDialogToOff: "off-peak in",
+			peakDialogOff: "Off-peak now — this will bill at off-peak rates.",
+			peakDialogSend: "Send anyway",
+			peakDialogSending: "Confirming…",
+			peakDialogCancel: "Cancel",
+			peakDialogError: "Could not confirm this send: ",
+			peakDialogError404: "The Host has not loaded the new allow route yet. Restart dsh-web and try again."
 		};
 
 		/** Locale namespace of the widget copy. */
@@ -296,7 +318,8 @@ window.__ModuleLoader__.load({
 		/**
 		 * "Poor mode": run the model only when DeepSeek bills at off-peak. The
 		 * Host is the authority (it gates and parks runs at the agent boundary);
-		 * this half mirrors the switch and blocks the composer during peak hours.
+		 * this half mirrors the switch and asks for confirmation before sending at
+		 * peak hours (the user may let this one run through at peak pricing).
 		 */
 		const poorListeners = new Set();
 		let poorState = { enabled: false, loaded: false };
@@ -353,6 +376,105 @@ window.__ModuleLoader__.load({
 			if (!poorState.enabled) return t_row("poorOff");
 			const tier = tierInfo(Date.now());
 			return tier.peak ? t_row("poorOnPeak") : t_row("poorOnOff");
+		}
+
+		/**
+		 * Peak-hours send confirmation. The Host still owns the gate: confirming
+		 * first asks for a one-shot permit (`poor-allow`), then replays the original
+		 * submit so the draft and attachments stay untouched while the dialog is open.
+		 */
+		const poorConfirmListeners = new Set();
+		let poorConfirmState = { open: false, sessionId: "", phase: "idle", error: "" };
+		let poorPending = null;
+
+		function subscribePoorConfirm(listener) {
+			poorConfirmListeners.add(listener);
+			return () => poorConfirmListeners.delete(listener);
+		}
+
+		function publishPoorConfirm(patch) {
+			poorConfirmState = { ...poorConfirmState, ...patch };
+			for (const listener of poorConfirmListeners) {
+				try {
+					listener();
+				} catch {}
+			}
+		}
+
+		function closePoorConfirm() {
+			poorPending = null;
+			publishPoorConfirm({ open: false, sessionId: "", phase: "idle", error: "" });
+		}
+
+		function confirmPoorSend() {
+			if (!poorConfirmState.open || poorConfirmState.phase === "sending") return;
+			const pending = poorPending;
+			if (!pending || !pending.sessionId) {
+				closePoorConfirm();
+				return;
+			}
+			publishPoorConfirm({ phase: "sending", error: "" });
+			fetch(POOR_ALLOW_ROUTE, {
+				method: "POST",
+				headers: { "content-type": "application/json" },
+				body: JSON.stringify({ sessionId: pending.sessionId })
+			})
+				.then((response) =>
+					response
+						.json()
+						.catch(() => null)
+						.then((body) => ({ response, body }))
+				)
+				.then(({ response, body }) => {
+					if (!response.ok || !body || body.ok !== true || body.allowed !== true) {
+						const detail =
+							response.status === 404
+								? t_row("peakDialogError404")
+								: body && typeof body.error === "string" && body.error
+									? body.error
+									: "HTTP " + response.status;
+						publishPoorConfirm({ phase: "idle", error: detail });
+						return;
+					}
+					if (typeof body.enabled === "boolean") publishPoor({ enabled: body.enabled, loaded: true });
+					const current = poorPending;
+					closePoorConfirm();
+					if (current && typeof current.original === "function") {
+						try {
+							current.original.apply(current.shell, current.args);
+						} catch (error) {
+							try {
+								console.error("[token-float] send failed", error);
+							} catch {}
+						}
+					}
+				})
+				.catch((error) => {
+					publishPoorConfirm({
+						phase: "idle",
+						error: String((error && error.message) || "network error")
+					});
+				});
+		}
+
+		function cancelPoorSend() {
+			if (poorConfirmState.phase === "sending") return;
+			closePoorConfirm();
+		}
+
+		/** Wrap a Session shell's submit: peak + poor mode opens the dialog instead. */
+		function poorSubmitGate(sessionId, shell, original, args) {
+			if (poorConfirmState.open) return;
+			const proceed = () => {
+				if (poorState.enabled && tierInfo(Date.now()).peak) {
+					poorPending = { sessionId, shell, original, args };
+					publishPoorConfirm({ open: true, sessionId, phase: "idle", error: "" });
+					return;
+				}
+				return original.apply(shell, args);
+			};
+			if (poorState.loaded) return proceed();
+			return pullPoor().then(proceed);
 		}
 
 		function loadDay() {
@@ -1208,12 +1330,123 @@ window.__ModuleLoader__.load({
 		function TokenRow({ meter, wide }) {
 			const snapshot = useMeter(meter);
 			const settings = snapshot.settings;
+			const poor = useSyncExternalStore(subscribePoor, () => poorState);
+
+			React.useEffect(() => {
+				if (!poor.loaded) pullPoor();
+			}, [poor.loaded]);
 
 			const toggle = useCallback(() => {
 				meter.updateSettings({ expanded: !meter.getSnapshot().settings.expanded });
 			}, [meter]);
 
-			if (!snapshot.active) return null;
+			const poorOn = poor.enabled === true;
+			const poorRow = h(
+				"div",
+				{
+					"data-dsh-token-float": "poor",
+					style: {
+						display: "flex",
+						alignItems: "center",
+						justifyContent: wide === false ? "center" : "space-between",
+						gap: 6,
+						minWidth: 0,
+						marginTop: 4,
+						paddingTop: wide === false ? 0 : 4,
+						borderTop: wide === false ? "none" : "1px solid " + hairline
+					}
+				},
+				wide === false
+					? null
+					: h(
+							"span",
+							{ style: { display: "flex", alignItems: "center", gap: 5, minWidth: 0 } },
+							h(
+								"span",
+								{
+									style: {
+										fontSize: 10,
+										lineHeight: "15px",
+										color: dim,
+										whiteSpace: "nowrap"
+									}
+								},
+								t_row("poorSwitch")
+							),
+							h(
+								"span",
+								{
+									style: {
+										fontSize: 10,
+										lineHeight: "15px",
+										color: poorOn ? accent : dim,
+										whiteSpace: "nowrap",
+										overflow: "hidden",
+										textOverflow: "ellipsis"
+									}
+								},
+								poorStatusText()
+							)
+						),
+				h(
+					"button",
+					{
+						type: "button",
+						role: "switch",
+						"aria-checked": poorOn,
+						"aria-label": t_row("poorSwitch"),
+						title: t_row("poorSwitchTitle"),
+						onClick: (event) => {
+							event.stopPropagation();
+							setPoorEnabled(!poorOn);
+						},
+						style: {
+							display: "inline-flex",
+							alignItems: "center",
+							flex: "0 0 auto",
+							width: 28,
+							height: 16,
+							padding: 2,
+							boxSizing: "border-box",
+							border: "none",
+							borderRadius: 999,
+							background: poorOn ? accent : "var(--dsw-alias-border-l2, rgba(120,120,130,0.35))",
+							cursor: "pointer",
+							transition: "background .15s ease"
+						}
+					},
+					h("span", {
+						style: {
+							display: "block",
+							width: 12,
+							height: 12,
+							borderRadius: "50%",
+							background: "#ffffff",
+							boxShadow: "0 1px 2px rgba(0,0,0,0.25)",
+							transform: poorOn ? "translateX(12px)" : "translateX(0)",
+							transition: "transform .15s ease"
+						}
+					})
+				)
+			);
+
+			if (!snapshot.active) {
+				return h(
+					"div",
+					{
+						style: {
+							width: "100%",
+							minWidth: 0,
+							boxSizing: "border-box",
+							padding: wide === false ? "4px 2px" : "6px 8px",
+							borderRadius: "var(--dsw-radius-md, 8px)",
+							color: strong,
+							lineHeight: "16px"
+						}
+					},
+					poorRow
+				);
+			}
 
 			const currency = settings.pricingMode === "manual" ? settings.currency : "\u00a5";
 			const wallet = snapshot.balance && snapshot.balance.currency === "USD" ? "$" : "\u00a5";
@@ -1467,7 +1700,242 @@ window.__ModuleLoader__.load({
 					}
 				},
 				head,
-				detail
+				detail,
+				poorRow
+			);
+		}
+
+		/** Invisible Session-scoped helper: wraps the Session composer shell's submit. */
+		function PoorSubmitGate({ sessionId, attach }) {
+			React.useEffect(() => {
+				if (typeof attach !== "function") return undefined;
+				try {
+					return attach(sessionId);
+				} catch {
+					return undefined;
+				}
+			}, [sessionId, attach]);
+			return null;
+		}
+
+		/** Frame-wide dialog shown when a peak-hours send needs the user's consent. */
+		function PoorConfirmDialog() {
+			const state = useSyncExternalStore(subscribePoorConfirm, () => poorConfirmState);
+			const dialogRef = React.useRef(null);
+			const cancelRef = React.useRef(null);
+			const sendRef = React.useRef(null);
+			const previousFocus = React.useRef(null);
+			const open = state.open;
+
+			React.useEffect(() => {
+				if (!open) return undefined;
+				try {
+					previousFocus.current = document.activeElement;
+				} catch {
+					previousFocus.current = null;
+				}
+				const focusTimer = window.setTimeout(() => {
+					try {
+						const target = cancelRef.current || dialogRef.current;
+						if (target && typeof target.focus === "function") target.focus();
+					} catch {}
+				}, 0);
+				const onKeyDown = (event) => {
+					if (event.key === "Escape") {
+						event.preventDefault();
+						event.stopPropagation();
+						cancelPoorSend();
+						return;
+					}
+					if (event.key !== "Tab") return;
+					const root = dialogRef.current;
+					if (!root || typeof root.querySelectorAll !== "function") return;
+					const focusable = Array.from(
+						root.querySelectorAll(
+							"button:not([disabled]), [href], input:not([disabled]), [tabindex]:not([tabindex='-1'])"
+						)
+					);
+					if (focusable.length === 0) {
+						event.preventDefault();
+						return;
+					}
+					const first = focusable[0];
+					const last = focusable[focusable.length - 1];
+					const active = document.activeElement;
+					const inside = root.contains && active ? root.contains(active) : false;
+					if (event.shiftKey) {
+						if (active === first || !inside) {
+							event.preventDefault();
+							last.focus();
+						}
+					} else if (active === last || !inside) {
+						event.preventDefault();
+						first.focus();
+					}
+				};
+				document.addEventListener("keydown", onKeyDown, true);
+				return () => {
+					window.clearTimeout(focusTimer);
+					document.removeEventListener("keydown", onKeyDown, true);
+					try {
+						const prev = previousFocus.current;
+						if (prev && typeof prev.focus === "function") prev.focus();
+					} catch {}
+				};
+			}, [open]);
+
+			if (!open) return null;
+
+			const tier = tierInfo(Date.now());
+			const countdown = formatDuration(tier.switchAt);
+			const tierLine = tier.peak
+				? t_row("peakLabel") + (countdown ? " · " + t_row("peakDialogToOff") + " " + countdown : "")
+				: t_row("peakDialogOff");
+			const sending = state.phase === "sending";
+			const buttonBase = {
+				borderRadius: "var(--dsw-radius-md, 8px)",
+				fontSize: 13,
+				lineHeight: "20px",
+				padding: "6px 14px",
+				cursor: sending ? "default" : "pointer",
+				fontFamily: "inherit"
+			};
+
+			return h(
+				"div",
+				{
+					"data-dsh-token-float": "peak-confirm",
+					style: {
+						position: "fixed",
+						inset: 0,
+						zIndex: 1000,
+						pointerEvents: "auto",
+						display: "flex",
+						alignItems: "center",
+						justifyContent: "center",
+						padding: "max(24px, var(--dsh-frame-overlay-top, 24px)) 24px",
+						boxSizing: "border-box"
+					}
+				},
+				h("div", {
+					"aria-hidden": true,
+					style: {
+						position: "absolute",
+						inset: 0,
+						background: "var(--dsw-alias-bg-mask-1, rgba(0,0,0,0.45))",
+						backdropFilter: "var(--dsw-mask-blur, blur(4px))"
+					},
+					onClick: cancelPoorSend
+				}),
+				h(
+					"div",
+					{
+						ref: dialogRef,
+						role: "dialog",
+						"aria-modal": "true",
+						"aria-labelledby": "dsh-tf-peak-title",
+						tabIndex: -1,
+						style: {
+							position: "relative",
+							display: "flex",
+							flexDirection: "column",
+							gap: 20,
+							width: "min(380px, 100%)",
+							maxWidth: "100%",
+							boxSizing: "border-box",
+							padding: "20px 0",
+							borderRadius: "var(--dsw-radius-panel, 12px)",
+							background: "var(--dsw-alias-bg-layer-2, #ffffff)",
+							color: strong,
+							boxShadow: "var(--dsw-elevation-prominent, 0 12px 40px rgba(0,0,0,0.28))",
+							outline: "none"
+						}
+					},
+					h(
+						"div",
+						{ style: { padding: "0 24px" } },
+						h(
+							"h2",
+							{
+								id: "dsh-tf-peak-title",
+								style: { margin: 0, fontSize: 16, lineHeight: "24px", fontWeight: 500, color: strong }
+							},
+							t_row("peakDialogTitle")
+						)
+					),
+					h(
+						"div",
+						{
+							style: {
+								padding: "0 24px",
+								display: "flex",
+								flexDirection: "column",
+								gap: 8,
+								fontSize: 13,
+								lineHeight: "20px",
+								color: dim
+							}
+						},
+						h("p", { style: { margin: 0 } }, t_row("peakDialogBody")),
+						h("p", { style: { margin: 0, fontSize: 12, color: dim } }, tierLine),
+						state.error
+							? h(
+									"p",
+									{
+										role: "alert",
+										style: { margin: 0, fontSize: 12, lineHeight: "18px", color: danger }
+									},
+									t_row("peakDialogError") + state.error
+								)
+							: null
+					),
+					h(
+						"div",
+						{
+							style: {
+								display: "flex",
+								justifyContent: "flex-end",
+								gap: 8,
+								padding: "0 24px"
+							}
+						},
+						h(
+							"button",
+							{
+								ref: cancelRef,
+								type: "button",
+								disabled: sending,
+								onClick: cancelPoorSend,
+								style: {
+									...buttonBase,
+									border: "1px solid var(--dsw-alias-border-l2, rgba(0,0,0,0.12))",
+									background: "transparent",
+									color: strong,
+									opacity: sending ? 0.5 : 1
+								}
+							},
+							t_row("peakDialogCancel")
+						),
+						h(
+							"button",
+							{
+								ref: sendRef,
+								type: "button",
+								disabled: sending,
+								onClick: confirmPoorSend,
+								style: {
+									...buttonBase,
+									border: "none",
+									background: accent,
+									color: "#ffffff",
+									fontWeight: 500,
+									opacity: sending ? 0.65 : 1
+								}
+							},
+							sending ? t_row("peakDialogSending") : t_row("peakDialogSend")
+						)
+					)
+				)
 			);
 		}
 
@@ -1715,73 +2183,61 @@ window.__ModuleLoader__.load({
 				} catch {}
 			}
 			try {
-				// Poor mode: mirror the Host switch and block the composer during peak.
+				// Poor mode: mirror the Host switch, wrap each Session composer's submit,
+				// and show the peak-hours confirmation dialog through the frame overlay.
 				ctx.effect(() => {
 					const timer = window.setInterval(pullPoor, 15000);
 					pullPoor();
 					return () => window.clearInterval(timer);
 				}, "token-float: poor mode status");
-				ctx.inject(["conversation", "sessions"], (scope) => {
-					scope.effect(() => {
-						const conversation = scope.get("conversation");
-						const sessions = scope.get("sessions");
-						const blocks = conversation && conversation.blocks;
-						if (!blocks || !sessions || !sessions.list) return () => {};
-						const blocked = new Map();
-						const sync = () => {
-							const active = poorState.enabled && tierInfo(Date.now()).peak;
-							let ids = [];
-							try {
-								ids = sessions.list.getSnapshot().ids || [];
-							} catch {
-								ids = [];
-							}
-							const reason = active ? t_row("poorBlockReason") : "";
-							const current = new Set(ids);
-							// Drop blocks we no longer own (turned off, off-peak, or locale change).
-							for (const [id, previous] of [...blocked]) {
-								const keep = active && current.has(id);
-								if (keep && previous === reason) continue;
-								try {
-									const now = blocks.storeFor(id).getSnapshot();
-									if (now && now.reason === previous) blocks.set(id, undefined);
-								} catch {}
-								blocked.delete(id);
-							}
-							if (!active) return;
-							for (const id of ids) {
-								if (blocked.get(id) === reason) continue;
-								try {
-									blocks.set(id, { reason });
-									blocked.set(id, reason);
-								} catch {}
-							}
+				ctx.inject(["slots", "conversation", "sessions"], (scope) => {
+					const conversation = scope.get("conversation");
+					const sessions = scope.get("sessions");
+					if (!conversation || !conversation.input || !sessions || typeof sessions.binding !== "function") return;
+					const attach = (sessionId) => {
+						if (!sessionId) return undefined;
+						let binding;
+						try {
+							binding = sessions.binding(sessionId);
+						} catch {
+							return undefined;
+						}
+						if (!binding) return undefined;
+						let shell;
+						try {
+							shell = conversation.input.for(binding.ctx);
+						} catch {
+							return undefined;
+						}
+						if (!shell || typeof shell.submit !== "function") return undefined;
+						const original = shell.submit;
+						const wrapped = function (...args) {
+							return poorSubmitGate(sessionId, shell, original, args);
 						};
-						const offPoor = subscribePoor(sync);
-						let offList = () => {};
-						try {
-							if (typeof sessions.list.subscribe === "function") offList = sessions.list.subscribe(sync);
-						} catch {}
-						let offLocale = () => {};
-						try {
-							offLocale = ctx.locale.subscribe(sync);
-						} catch {}
-						const timer = window.setInterval(sync, 5000);
-						sync();
+						shell.submit = wrapped;
 						return () => {
-							window.clearInterval(timer);
-							offPoor();
-							try { offList(); } catch {}
-							try { offLocale(); } catch {}
-							for (const [id, reason] of [...blocked]) {
-								try {
-									const current = blocks.storeFor(id).getSnapshot();
-									if (current && current.reason === reason) blocks.set(id, undefined);
-								} catch {}
-							}
-							blocked.clear();
+							if (shell.submit === wrapped) shell.submit = original;
 						};
-					}, "token-float: poor mode composer blocks");
+					};
+					scope.slots.inject("conversation.input.left", () =>
+						scope.slots.register(
+							{
+								name: "conversation.input.left",
+								id: "token-float-poor-gate",
+								inject: () => ({ attach })
+							},
+							PoorSubmitGate
+						)
+					);
+					scope.slots.inject("shell.overlay", () =>
+						scope.slots.register(
+							{
+								name: "shell.overlay",
+								id: "token-float-poor-confirm"
+							},
+							PoorConfirmDialog
+						)
+					);
 				});
 			} catch (error) {
 				try {

@@ -101,11 +101,19 @@ function kickRecalc() {
  * State lives in `~/.dsh/dsh-token-float/poor-mode.json`:
  *   GET  /dsh-token-float-api/poor-mode            → { ok, enabled, peak }
  *   POST /dsh-token-float-api/poor-mode { enabled } → persists the switch
+ *
+ * A send confirmed in the client's peak-hours dialog asks for a one-shot permit
+ * first (`POST /dsh-token-float-api/poor-allow { sessionId }`). The permit lets
+ * that Session through `agent/pre-step` and stops `poorEnforce` from cancelling
+ * it; it is released when the turn ends.
  */
 const POOR_PATH = join(homedir(), '.dsh', 'dsh-token-float', 'poor-mode.json')
 const POOR_TICK_MS = 10_000
 const POOR_CANCEL_REASON = '穷鬼模式：DeepSeek API 峰价时段，已自动暂停运行'
 const POOR_CONTINUE_TEXT = '（穷鬼模式：现在已进入谷价时段，之前的工作在峰价时段被自动暂停。请从中断处继续刚才的工作，不要重复已完成的部分。）'
+/** A confirmed peak send stays usable for this long and may queue this many times. */
+const POOR_ALLOW_TTL_MS = 10 * 60_000
+const POOR_ALLOW_MAX_CREDITS = 20
 
 const poor = {
   enabled: false,
@@ -113,6 +121,7 @@ const poor = {
   disposed: false,
   parked: new Map(),
   continueIds: new Set(),
+  allow: new Map(),
   timer: null
 }
 
@@ -146,6 +155,46 @@ async function readPoorConfig() {
 async function writePoorConfig(enabled) {
   await fs.mkdir(dirname(POOR_PATH), { recursive: true })
   await fs.writeFile(POOR_PATH, JSON.stringify({ enabled: enabled === true, updatedAt: Date.now() }, null, 2) + '\n', 'utf8')
+}
+
+/** One-shot permits for sends the user explicitly confirmed at peak hours. */
+function poorTouchAllow(id) {
+  const entry = poor.allow.get(id)
+  if (!entry) return undefined
+  const now = Date.now()
+  if (!Number.isFinite(entry.expiresAt) || entry.expiresAt <= now) {
+    poor.allow.delete(id)
+    return undefined
+  }
+  entry.expiresAt = now + POOR_ALLOW_TTL_MS
+  return entry
+}
+
+function poorGrantAllow(id) {
+  const now = Date.now()
+  const entry = poorTouchAllow(id) || { credits: 0, inTurn: false, expiresAt: now + POOR_ALLOW_TTL_MS }
+  entry.credits = Math.min(POOR_ALLOW_MAX_CREDITS, entry.credits + 1)
+  entry.expiresAt = now + POOR_ALLOW_TTL_MS
+  poor.allow.set(id, entry)
+  return entry
+}
+
+function poorConsumeAllow(id, hasMessages) {
+  const entry = poorTouchAllow(id)
+  if (!entry) return false
+  if (!entry.inTurn) {
+    if (entry.credits <= 0) return false
+    entry.inTurn = true
+  }
+  if (hasMessages && entry.credits > 0) entry.credits -= 1
+  return true
+}
+
+function poorReleaseAllow(id) {
+  const entry = poor.allow.get(id)
+  if (!entry) return
+  entry.inTurn = false
+  if (entry.credits <= 0) poor.allow.delete(id)
 }
 
 function readJsonBody(req, limit = 4096) {
@@ -284,6 +333,7 @@ function poorEnforce() {
   if (poor.disposed) return
   const peak = isPeakMs(Date.now())
   if (!poor.enabled || !peak) {
+    poor.allow.clear()
     poorResume()
     return
   }
@@ -297,6 +347,9 @@ function poorEnforce() {
   }
   for (const agent of list) {
     if (!agent || agent.status !== 'running') continue
+    // A send the user confirmed at peak keeps its Session running until the
+    // turn ends; Enforce must not cancel it out from under the model.
+    if (poorTouchAllow(agent.id)) continue
     try {
       agent.cancel({ kind: 'hook', reason: POOR_CANCEL_REASON }, { keepInbox: true })
       poor.continueIds.add(agent.id)
@@ -310,6 +363,8 @@ async function poorPreStep(payload, next) {
   if (poor.disposed || !poor.enabled || !isPeakMs(Date.now())) return next()
   const agent = payload && payload.agent
   const messages = payload && Array.isArray(payload.messages) ? payload.messages : []
+  // Confirmed at peak in the composer dialog: let this run through.
+  if (agent && agent.id && poorConsumeAllow(agent.id, messages.length > 0)) return next()
   if (agent && agent.id) {
     poorPark(agent.id, messages)
     // A turn rejected on its own first step has the user's message parked;
@@ -346,8 +401,15 @@ function poorOnStatus(payload) {
   if (restored > 0 || (hadParked && poorInboxHasAny(agent))) poorWakeHead(agent)
 }
 
+function poorOnSessionEvent(session, event) {
+  if (poor.disposed || !event || event.type !== 'turn/end') return
+  const id = session && session.id
+  if (id) poorReleaseAllow(id)
+}
+
 function setPoorEnabled(enabled) {
   poor.enabled = enabled === true
+  if (!poor.enabled) poor.allow.clear()
   try {
     poorEnforce()
   } catch (error) {
@@ -360,6 +422,7 @@ function installPoorMode(ctx) {
   poor.disposed = false
   ctx.on('agent/pre-step', poorPreStep, { prepend: true })
   ctx.on('agent/status', poorOnStatus)
+  ctx.on('session/event', poorOnSessionEvent)
   poor.timer = setInterval(() => {
     try {
       poorEnforce()
@@ -374,6 +437,7 @@ function installPoorMode(ctx) {
     poor.timer = null
     poor.parked.clear()
     poor.continueIds.clear()
+    poor.allow.clear()
   }, 'dsh-token-float: poor mode lifetime')
   readPoorConfig()
     .then((enabled) => {
@@ -424,6 +488,28 @@ export function apply(ctx) {
               await writePoorConfig(enabled.enabled)
               setPoorEnabled(enabled.enabled)
               respond(res, 200, { ok: true, enabled: poor.enabled, peak: isPeakMs(Date.now()) })
+              return
+            }
+            if (method === 'poor-allow') {
+              if (req.method !== 'POST') {
+                respond(res, 405, { error: 'poor-allow accepts POST' })
+                return
+              }
+              const body = await readJsonBody(req)
+              const sessionId = body && typeof body === 'object' && typeof body.sessionId === 'string' ? body.sessionId.trim() : ''
+              if (!sessionId) {
+                respond(res, 400, { error: 'expected { "sessionId": string }' })
+                return
+              }
+              const entry = poorGrantAllow(sessionId)
+              respond(res, 200, {
+                ok: true,
+                sessionId,
+                allowed: true,
+                expiresAt: entry.expiresAt,
+                enabled: poor.enabled,
+                peak: isPeakMs(Date.now())
+              })
               return
             }
             if (method !== 'ledger') {
